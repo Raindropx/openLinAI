@@ -1,4 +1,4 @@
-import { mapBackupImageUrls } from '../../../../../shared/task-backup'
+import { visitBackupImageUrls } from '../../../../../shared/task-backup'
 
 export const normalizeComparableUrl = (url: string) =>
   url
@@ -9,9 +9,8 @@ export const normalizeComparableUrl = (url: string) =>
 
 export function collectGalleryImageReferences(value: unknown): Set<string> {
   const urls = new Set<string>()
-  mapBackupImageUrls(value, (url) => {
+  visitBackupImageUrls(value, (url) => {
     urls.add(normalizeComparableUrl(url))
-    return url
   })
   return urls
 }

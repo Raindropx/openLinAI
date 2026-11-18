@@ -18,6 +18,28 @@ import { TaskListDownloadButton } from './components/TaskListDownloadButton'
 import { TaskListFinishedAlertButton } from './components/TaskListFinishedAlertButton'
 
 const client = hc<AppType>('/')
+const BATCH_DELETE_CHUNK_SIZE = 10000
+
+async function deleteTasksInBatches(ids: string[], keepImage: boolean) {
+  let deletedCount = 0
+  const deletedIds = new Set<string>()
+  for (let offset = 0; offset < ids.length; offset += BATCH_DELETE_CHUNK_SIZE) {
+    const chunk = ids.slice(offset, offset + BATCH_DELETE_CHUNK_SIZE)
+    const res = await client.api.task.batch.$delete({
+      json: {
+        ids: chunk,
+        keepImage,
+      },
+    })
+    const json = await res.json()
+    if (!json.success) {
+      throw new Error(json.error)
+    }
+    deletedCount += json.count
+    for (const id of chunk) deletedIds.add(id)
+  }
+  return { deletedCount, deletedIds }
+}
 
 interface TaskListHeaderProps {
   tasks: Task[]
@@ -65,33 +87,24 @@ export function TaskListHeader({
 
     setDeletingErrors(true)
     try {
-      let successCount = 0
-      for (const task of errorTasks) {
-        try {
-          const res = await client.api.task[':id'].$delete({
-            param: { id: task.id },
-            query: {
-              keepImage: gptImageSettings.keepImageWhenDeleteTask
-                ? 'true'
-                : 'false',
-            },
-          })
-          const json = await res.json()
-          if (json.success) successCount++
-        } catch (e) {
-          // ignore individual errors
-        }
-      }
-      message.success(t('成功删除 {0} 个错误任务', [successCount]))
+      const { deletedCount, deletedIds } = await deleteTasksInBatches(
+        errorTasks.map((task) => task.id),
+        Boolean(gptImageSettings.keepImageWhenDeleteTask),
+      )
+      setDownloadedIds(downloadedIds.filter((id) => !deletedIds.has(id)))
+      message.success(t('成功删除 {0} 个错误任务', [deletedCount]))
     } catch (error) {
-      message.error(t('删除错误任务失败'))
+      message.error(
+        error instanceof Error ? t(error.message) : t('删除错误任务失败'),
+      )
     } finally {
       setDeletingErrors(false)
     }
   }
 
   const handleDeleteDownloaded = () => {
-    const toDelete = tasks.filter((t) => downloadedIds.includes(t.id))
+    const downloadedIdSet = new Set(downloadedIds)
+    const toDelete = tasks.filter((t) => downloadedIdSet.has(t.id))
     if (toDelete.length === 0) {
       message.info(t('没有已下载的任务'))
       return
@@ -117,26 +130,16 @@ export function TaskListHeader({
       onOk: async () => {
         setDeletingDownloaded(true)
         try {
-          let successCount = 0
-          for (const task of toDelete) {
-            try {
-              const res = await client.api.task[':id'].$delete({
-                param: { id: task.id },
-                query: {
-                  keepImage: gptImageSettings.keepImageWhenDeleteTask
-                    ? 'true'
-                    : 'false',
-                },
-              })
-              const json = await res.json()
-              if (json.success) successCount++
-            } catch (e) {
-              // ignore individual errors
-            }
-          }
-          message.success(t('成功删除 {0} 个已下载任务', [successCount]))
+          const { deletedCount, deletedIds } = await deleteTasksInBatches(
+            toDelete.map((task) => task.id),
+            Boolean(gptImageSettings.keepImageWhenDeleteTask),
+          )
+          setDownloadedIds(downloadedIds.filter((id) => !deletedIds.has(id)))
+          message.success(t('成功删除 {0} 个已下载任务', [deletedCount]))
         } catch (error) {
-          message.error(t('批量删除失败'))
+          message.error(
+            error instanceof Error ? t(error.message) : t('批量删除失败'),
+          )
         } finally {
           setDeletingDownloaded(false)
         }
@@ -186,42 +189,29 @@ export function TaskListHeader({
           onOk: async () => {
             setClearingAll(true)
             try {
-              let successCount = 0
-              const deletedIds = new Set<string>()
-              for (const task of tasksToDelete) {
-                try {
-                  const res = await client.api.task[':id'].$delete({
-                    param: { id: task.id },
-                    query: {
-                      keepImage: gptImageSettings.keepImageWhenDeleteTask
-                        ? 'true'
-                        : 'false',
-                    },
-                  })
-                  const json = await res.json()
-                  if (json.success) {
-                    successCount++
-                    deletedIds.add(task.id)
-                  }
-                } catch (e) {
-                  // Continue clearing the remaining tasks.
-                }
-              }
+              const { deletedCount, deletedIds } = await deleteTasksInBatches(
+                tasksToDelete.map((task) => task.id),
+                Boolean(gptImageSettings.keepImageWhenDeleteTask),
+              )
 
               setDownloadedIds(
                 downloadedIds.filter((id) => !deletedIds.has(id)),
               )
 
-              if (successCount === tasksToDelete.length) {
-                message.success(t('已清空全部 {0} 个任务', [successCount]))
+              if (deletedCount === tasksToDelete.length) {
+                message.success(t('已清空全部 {0} 个任务', [deletedCount]))
               } else {
                 message.warning(
                   t('已删除 {0} 个任务，{1} 个删除失败', [
-                    successCount,
-                    tasksToDelete.length - successCount,
+                    deletedCount,
+                    tasksToDelete.length - deletedCount,
                   ]),
                 )
               }
+            } catch (error) {
+              message.error(
+                error instanceof Error ? t(error.message) : t('删除失败'),
+              )
             } finally {
               setClearingAll(false)
             }

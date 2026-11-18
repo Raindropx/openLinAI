@@ -143,6 +143,39 @@ export const taskBackupSchema = z.object({
 
 export type TaskBackup = z.infer<typeof taskBackupSchema>
 
+const BACKUP_IMAGE_ARRAY_KEYS = new Set(['images', 'inputImages', 'outputUrls'])
+const BACKUP_IMAGE_STRING_KEYS = new Set([
+  'outputUrl',
+  'imageUrl',
+  'referenceImageUrl',
+  'maskImageUrl',
+  'firstImageUrl',
+  'lastImageUrl',
+])
+
+/** Visit only image fields without allocating cloned arrays or objects. */
+export function visitBackupImageUrls(
+  value: unknown,
+  visit: (url: string) => void,
+): void {
+  if (Array.isArray(value)) {
+    for (const item of value) visitBackupImageUrls(item, visit)
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  for (const [key, item] of Object.entries(value)) {
+    if (BACKUP_IMAGE_ARRAY_KEYS.has(key) && Array.isArray(item)) {
+      for (const url of item) {
+        if (typeof url === 'string') visit(url)
+      }
+    } else if (BACKUP_IMAGE_STRING_KEYS.has(key) && typeof item === 'string') {
+      visit(item)
+    } else if (item && typeof item === 'object') {
+      visitBackupImageUrls(item, visit)
+    }
+  }
+}
+
 /** Visit only image fields, preserving prompt text even when it looks like a URL. */
 export function mapBackupImageUrls(
   value: unknown,
@@ -153,17 +186,12 @@ export function mapBackupImageUrls(
   if (!value || typeof value !== 'object') return value
   return Object.fromEntries(
     Object.entries(value).map(([key, item]) => {
-      if (['images', 'inputImages', 'outputUrls'].includes(key) && Array.isArray(item))
+      if (BACKUP_IMAGE_ARRAY_KEYS.has(key) && Array.isArray(item))
         return [
           key,
           item.map((url) => (typeof url === 'string' ? map(url) : url)),
         ]
-      if (
-        ['outputUrl', 'imageUrl', 'referenceImageUrl', 'maskImageUrl', 'firstImageUrl', 'lastImageUrl'].includes(
-          key,
-        ) &&
-        typeof item === 'string'
-      )
+      if (BACKUP_IMAGE_STRING_KEYS.has(key) && typeof item === 'string')
         return [key, map(item)]
       return [key, mapBackupImageUrls(item, map)]
     }),

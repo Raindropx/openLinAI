@@ -63,6 +63,10 @@ export const Home = () => {
     if (scrollRoot) scrollRoot.scrollTop = 0
   }, [mobilePanel, resourcePanel, desktopLayout])
 
+  const folderIdSet = useMemo(
+    () => new Set(folders.map((folder) => folder.id)),
+    [folders],
+  )
   const imageTasks = useMemo(
     () =>
       tasks.filter(
@@ -71,9 +75,9 @@ export const Home = () => {
             task.rawTemplate?.usageType === 'chat-image') &&
           (folderId
             ? task.folderId === folderId
-            : !folders.some((folder) => folder.id === task.folderId)),
+            : !task.folderId || !folderIdSet.has(task.folderId)),
       ),
-    [tasks, folderId, folders],
+    [tasks, folderId, folderIdSet],
   )
 
   // 生成新任务后让画布自动聚焦到最新任务

@@ -382,7 +382,7 @@ async function generateGPTImageNew(options: GenerateGPTImageOptions) {
     requestId = getBillingRequestId(response.response.headers)
   }
 
-  const imageBuffers: Buffer[] = []
+  const filenames: string[] = []
 
   if (res.data && res.data.length > 0) {
     for (const item of res.data) {
@@ -390,6 +390,7 @@ async function generateGPTImageNew(options: GenerateGPTImageOptions) {
 
       if (item.b64_json) {
         imageBuffer = decodeImageBase64(item.b64_json)
+        item.b64_json = undefined
       } else if (item.url) {
         const imageResponse = await generationFetch(item.url)
         if (!imageResponse.ok) {
@@ -401,16 +402,15 @@ async function generateGPTImageNew(options: GenerateGPTImageOptions) {
       }
 
       if (imageBuffer) {
-        imageBuffers.push(imageBuffer)
+        const saved = await persistImageBuffers(
+          [imageBuffer],
+          generationMetadata,
+          options.gptImageOptions?.outputFormat,
+        )
+        filenames.push(...saved)
       }
     }
   }
-
-  const filenames = await persistImageBuffers(
-    imageBuffers,
-    generationMetadata,
-    options.gptImageOptions?.outputFormat,
-  )
 
   return {
     filenames,

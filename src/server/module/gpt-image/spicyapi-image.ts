@@ -58,8 +58,7 @@ async function runHandleSpicyImageGeneration(options: {
       status: 500,
       data: { success: false as const, error: '[服务] Failed to create task' },
     }
-  await taskManager.updateTaskStatus(task.id, 'running')
-  await taskManager.updateTask(task.id, { providerQuality: 'auto' })
+  await taskManager.updateTask(task.id, { status: 'running', providerQuality: 'auto' })
   const startedAt = Date.now()
   const requestIds: string[] = []
   const filenames: string[] = []

@@ -359,7 +359,12 @@ async function runHandleChatImageGeneration(options: {
       const { usage, billing } = summarizeProviderImageUsage(
         successful.map((result) => result.usage),
       )
+      const duration = Date.now() - startTime
+      const outputUrls = filenames.map((f) => `${GENERATED_IMAGES_API_PATH}/${f}`)
       await taskManager.updateTask(task.id, {
+        status: 'completed',
+        duration,
+        outputUrls,
         ...(usage ? { gptTokenUsage: usage } : {}),
         imageBilling: billing || {
           status: 'unavailable',
@@ -381,13 +386,7 @@ async function runHandleChatImageGeneration(options: {
       }
     }
 
-    const duration = Date.now() - startTime
     const outputUrls = filenames.map((f) => `${GENERATED_IMAGES_API_PATH}/${f}`)
-    await taskManager.updateTask(task.id, {
-      status: 'completed',
-      duration,
-      outputUrls,
-    })
 
     logger.info(`Chat-completions image task finished`)
     return {

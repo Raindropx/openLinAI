@@ -27,3 +27,57 @@ export const imageThumbnailUrl = (src: string, version = '') => {
   url.searchParams.set('cacheVersion', version)
   return `${url.pathname}${url.search}${url.hash}`
 }
+
+export interface LocalImageMetadata {
+  width?: number
+  height?: number
+  bytes?: number
+}
+
+const MAX_CLIENT_METADATA_CACHE = 1024
+const clientMetadataCache = new Map<string, LocalImageMetadata>()
+const pendingMetadataRequests = new Map<string, Promise<LocalImageMetadata>>()
+
+export function getCachedImageMetadata(
+  metadataUrl?: string,
+): LocalImageMetadata | undefined {
+  if (!metadataUrl) return undefined
+  const cached = clientMetadataCache.get(metadataUrl)
+  if (cached) {
+    clientMetadataCache.delete(metadataUrl)
+    clientMetadataCache.set(metadataUrl, cached)
+  }
+  return cached
+}
+
+export async function fetchLocalImageMetadata(
+  metadataUrl: string,
+): Promise<LocalImageMetadata> {
+  const cached = getCachedImageMetadata(metadataUrl)
+  if (cached) return cached
+  const inflight = pendingMetadataRequests.get(metadataUrl)
+  if (inflight) return inflight
+
+  const request = fetch(metadataUrl)
+    .then((response) => {
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`)
+      }
+      return response.json() as Promise<LocalImageMetadata>
+    })
+    .then((metadata) => {
+      clientMetadataCache.delete(metadataUrl)
+      clientMetadataCache.set(metadataUrl, metadata)
+      if (clientMetadataCache.size > MAX_CLIENT_METADATA_CACHE) {
+        const oldestKey = clientMetadataCache.keys().next().value
+        if (oldestKey !== undefined) clientMetadataCache.delete(oldestKey)
+      }
+      return metadata
+    })
+    .finally(() => {
+      pendingMetadataRequests.delete(metadataUrl)
+    })
+
+  pendingMetadataRequests.set(metadataUrl, request)
+  return request
+}

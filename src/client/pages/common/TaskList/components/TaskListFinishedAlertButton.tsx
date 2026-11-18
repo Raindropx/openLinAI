@@ -40,23 +40,26 @@ export function TaskListFinishedAlertButton({
         (t) => t.status === 'completed' || t.status === 'failed',
       )
 
-      const hasNewlyFinishedTask = tasks.some((t) => {
-        const prev = prevTasks.find((pt) => pt.id === t.id)
-        return (
-          (t.status === 'completed' || t.status === 'failed') &&
-          prev &&
-          (prev.status === 'pending' || prev.status === 'running')
-        )
-      })
+      if (isAllDone && Notification.permission === 'granted') {
+        const prevActiveIds = new Set<string>()
+        for (const pt of prevTasks) {
+          if (pt.status === 'pending' || pt.status === 'running') {
+            prevActiveIds.add(pt.id)
+          }
+        }
+        const hasNewlyFinishedTask =
+          prevActiveIds.size > 0 &&
+          tasks.some(
+            (t) =>
+              (t.status === 'completed' || t.status === 'failed') &&
+              prevActiveIds.has(t.id),
+          )
 
-      if (
-        isAllDone &&
-        hasNewlyFinishedTask &&
-        Notification.permission === 'granted'
-      ) {
-        new Notification(t('LinAI 所有任务已完成'), {
-          body: t('请在任务列表查看详情'),
-        })
+        if (hasNewlyFinishedTask) {
+          new Notification(t('LinAI 所有任务已完成'), {
+            body: t('请在任务列表查看详情'),
+          })
+        }
       }
     }
 

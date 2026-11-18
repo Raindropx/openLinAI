@@ -29,6 +29,7 @@ const FFMPEG_MAX_CONCURRENCY = Math.max(
   ),
 )
 let activeFfmpegTasks = 0
+const ffmpegHighPriorityQueue: Array<() => void> = []
 const ffmpegTaskQueue: Array<() => void> = []
 
 type ImageBackend = 'sharp' | 'ffmpeg'
@@ -51,9 +52,14 @@ function getFfmpegBin(): string {
   return process.env.FFMPEG_BIN || 'ffmpeg'
 }
 
-async function withFfmpegSlot<T>(task: () => Promise<T>): Promise<T> {
+async function withFfmpegSlot<T>(
+  task: () => Promise<T>,
+  priority = false,
+): Promise<T> {
   if (activeFfmpegTasks >= FFMPEG_MAX_CONCURRENCY) {
-    await new Promise<void>((resolve) => ffmpegTaskQueue.push(resolve))
+    await new Promise<void>((resolve) =>
+      (priority ? ffmpegHighPriorityQueue : ffmpegTaskQueue).push(resolve),
+    )
   } else {
     activeFfmpegTasks += 1
   }
@@ -61,7 +67,8 @@ async function withFfmpegSlot<T>(task: () => Promise<T>): Promise<T> {
   try {
     return await task()
   } finally {
-    const nextTask = ffmpegTaskQueue.shift()
+    const nextTask =
+      ffmpegHighPriorityQueue.shift() ?? ffmpegTaskQueue.shift()
     if (nextTask) {
       nextTask()
     } else {
@@ -145,7 +152,7 @@ function runFfmpegStdin(input: Buffer, args: string[]): Promise<Buffer> {
 }
 
 function runQueuedFfmpegStdin(input: Buffer, args: string[]): Promise<Buffer> {
-  return withFfmpegSlot(() => runFfmpegStdin(input, args))
+  return withFfmpegSlot(() => runFfmpegStdin(input, args), true)
 }
 
 /**
@@ -323,18 +330,10 @@ export async function generateThumbnailFile(
     return
   }
   const sharp = (await import('sharp')).default
-  const metadata = await sharp(sourcePath, {
-    limitInputPixels: IMAGE_MAX_INPUT_PIXELS,
-  }).metadata()
-  if (!metadata.width || !metadata.height) {
-    return
-  }
-  const width = metadata.width > metadata.height ? undefined : THUMB_SIZE
-  const height = metadata.width > metadata.height ? THUMB_SIZE : undefined
   const thumbBuffer = await sharp(sourcePath, {
     limitInputPixels: IMAGE_MAX_INPUT_PIXELS,
   })
-    .resize(width, height)
+    .resize(THUMB_SIZE, THUMB_SIZE, { fit: 'outside' })
     .webp({ quality: THUMB_COMPRESS_QUALITY })
     .toBuffer()
   await fs.writeFile(thumbPath, thumbBuffer)

@@ -5,6 +5,7 @@ import type {
   VideoSources,
   VideoTask,
 } from '../../../shared/video'
+import { resourceRevision } from '../../common/resource-events'
 import { taskManager, type Task } from '../../common/task-manager'
 import { videoEndpointSettings } from '../../common/video-endpoint-settings'
 import { validateVideoApiTarget } from './endpoint-network'
@@ -53,6 +54,7 @@ export class VideoManager {
   private actions = new Map<string, Promise<unknown>>()
   private timer?: ReturnType<typeof setTimeout>
   private ticking?: Promise<void>
+  private idleTasksRevision?: number
   private stopped = false
 
   private serial<T>(id: string, action: () => Promise<T>): Promise<T> {
@@ -69,7 +71,7 @@ export class VideoManager {
   }
 
   async task(id: string) {
-    const task = (await taskManager.getTasks()).find(
+    const task = (await taskManager.getTasks(true)).find(
       (item) => item.id === id && item.video,
     )
     if (!task?.video) throw new Error('视频任务不存在')
@@ -91,7 +93,7 @@ export class VideoManager {
       if (reference.type !== 'image')
         await this.network.validate(reference.remoteUrl)
     }
-    const all = await taskManager.getTasks()
+    const all = await taskManager.getTasks(true)
     if (
       all.filter((task) => task.video && activeGeneration(task.video)).length >=
       32
@@ -128,7 +130,7 @@ export class VideoManager {
   }
 
   async recover() {
-    for (const task of await taskManager.getTasks()) {
+    for (const task of await taskManager.getTasks(true)) {
       if (!task.video) continue
       if (
         task.video.generationStatus === 'submitting' &&
@@ -153,10 +155,19 @@ export class VideoManager {
     await syncVideoEndpoints()
     clearTimeout(this.timer)
     this.stopped = false
+    this.idleTasksRevision = undefined
     await this.recover()
     const schedule = () => {
       if (this.stopped) return
       this.timer = setTimeout(() => {
+        if (
+          this.idleTasksRevision === resourceRevision('tasks') &&
+          !this.generating.size &&
+          !this.retrieving.size
+        ) {
+          schedule()
+          return
+        }
         void this.tick()
           .catch(() => {})
           .finally(schedule)
@@ -187,9 +198,17 @@ export class VideoManager {
   }
 
   private async tickOnce() {
-    for (const task of await taskManager.getTasks()) {
+    const rev = resourceRevision('tasks')
+    let hasActiveWork = false
+    for (const task of await taskManager.getTasks(true)) {
       if (this.stopped) break
       if (!task.video || this.deleting.has(task.id)) continue
+      if (
+        activeGeneration(task.video) ||
+        task.video.retrievalStatus === 'queued'
+      ) {
+        hasActiveWork = true
+      }
       if (
         activeGeneration(task.video) &&
         Date.now() >
@@ -222,6 +241,13 @@ export class VideoManager {
           this.retrieve(task.id, signal),
         )
     }
+    this.idleTasksRevision =
+      !hasActiveWork &&
+      !this.generating.size &&
+      !this.retrieving.size &&
+      resourceRevision('tasks') === rev
+        ? rev
+        : undefined
   }
 
   private launch(
@@ -758,7 +784,7 @@ export class VideoManager {
         )
         runs.forEach((run) => run.controller.abort())
         await Promise.all(runs.map((run) => run.done))
-        const task = (await taskManager.getTasks()).find(
+        const task = (await taskManager.getTasks(true)).find(
           (item) => item.id === id,
         )
         if (task?.video)

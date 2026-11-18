@@ -8,7 +8,16 @@ import { resourceRevision } from './resource-events'
 import { taskListActions } from '../../shared/task-list'
 
 const epoch = randomUUID()
-let cached: { revision: string; tasks: Task[]; byId: Map<string, Task>; folders: Awaited<ReturnType<typeof taskManager.getFolders>> } | undefined
+const summaryCache = new WeakMap<Task, Task>()
+let cached: {
+  revision: string
+  tasks: Task[]
+  summaries: Task[]
+  byId: Map<string, Task>
+  folders: Awaited<ReturnType<typeof taskManager.getFolders>>
+  folderIdSet: Set<string>
+  folderNameById: Map<string, string>
+} | undefined
 let reading: Promise<NonNullable<typeof cached>> | undefined
 export async function taskSnapshot(): Promise<NonNullable<typeof cached>> {
   const stamps = await Promise.all(['tasks.json', 'task-folders.json'].map(async (name) => {
@@ -20,9 +29,20 @@ export async function taskSnapshot(): Promise<NonNullable<typeof cached>> {
   if (cached?.revision === revision) return cached
   if (reading) { await reading; return taskSnapshot() }
   const promise = (async () => {
-    const [records, folders] = await Promise.all([taskManager.getTasks(true), taskManager.getFolders()])
+    const [records, folders] = await Promise.all([taskManager.getTasks(true), taskManager.getFolders(true)])
     const tasks = [...records].sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
-    const snapshot = { revision, tasks, folders, byId: new Map(tasks.map((task) => [task.id, task])) }
+    const summaries = tasks.map(summarizeTask)
+    const folderIdSet = new Set(folders.map((folder) => folder.id))
+    const folderNameById = new Map(folders.map((folder) => [folder.id, folder.name]))
+    const snapshot = {
+      revision,
+      tasks,
+      summaries,
+      folders,
+      folderIdSet,
+      folderNameById,
+      byId: new Map(tasks.map((task) => [task.id, task])),
+    }
     if (resourceRevision('tasks') === eventRevision) cached = snapshot
     return snapshot
   })()
@@ -33,7 +53,9 @@ export async function taskSnapshot(): Promise<NonNullable<typeof cached>> {
 
 /** The catalog drives global selection/download/review without sending historical image snapshots. */
 export function summarizeTask(task: Task): Task {
-  return {
+  const existing = summaryCache.get(task)
+  if (existing) return existing
+  const summary: Task = {
     id: task.id, folderId: task.folderId, source: task.source,
     mediaType: task.mediaType, video: task.video,
     status: task.status, createdAt: task.createdAt,
@@ -56,15 +78,17 @@ export function summarizeTask(task: Task): Task {
     },
     summaryOnly: true,
   }
+  summaryCache.set(task, summary)
+  return summary
 }
 
 export async function getTaskPage(options: { page: number; pageSize: number; ids?: string[]; folderId?: string; search?: string; sort?: string }) {
   const snapshot = await taskSnapshot()
   let tasks = options.ids
     ? options.ids.flatMap((id) => { const task = snapshot.byId.get(id); return task ? [task] : [] })
-    : snapshot.tasks.filter((task) => options.folderId === undefined || (options.folderId ? task.folderId === options.folderId : !snapshot.folders.some((folder) => folder.id === task.folderId)))
+    : snapshot.tasks.filter((task) => options.folderId === undefined || (options.folderId ? task.folderId === options.folderId : !task.folderId || !snapshot.folderIdSet.has(task.folderId)))
   const keyword = options.search?.trim().toLocaleLowerCase('zh-CN')
-  if (keyword) tasks = tasks.filter((task) => [task.rawTemplate?.title, task.rawTemplate?.prompt, task.originalPrompt, task.rawTemplate?.folder, task.endpointName, task.status, snapshot.folders.find((folder) => folder.id === task.folderId)?.name].some((value) => String(value ?? '').toLocaleLowerCase('zh-CN').includes(keyword)))
+  if (keyword) tasks = tasks.filter((task) => [task.rawTemplate?.title, task.rawTemplate?.prompt, task.originalPrompt, task.rawTemplate?.folder, task.endpointName, task.status, task.folderId ? snapshot.folderNameById.get(task.folderId) : undefined].some((value) => String(value ?? '').toLocaleLowerCase('zh-CN').includes(keyword)))
   if (options.sort && options.sort !== 'default') {
     tasks = [...tasks].sort((a, b) => {
       const title = () => (a.rawTemplate?.title || a.rawTemplate?.prompt || '').localeCompare(b.rawTemplate?.title || b.rawTemplate?.prompt || '', 'zh-CN', { numeric: true, sensitivity: 'base' })

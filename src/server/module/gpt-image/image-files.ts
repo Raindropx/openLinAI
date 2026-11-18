@@ -196,14 +196,18 @@ async function persistImageBuffer(
 
 /** Images gateways may return a data URL prefix, whitespace or missing padding. */
 export function decodeImageBase64(value: string): Buffer {
-  const encoded = value
-    .trim()
-    .replace(/^data:[^,]*;base64,/i, '')
-    .replace(/\s/g, '')
+  let encoded = value.trim()
+  if (/^data:/i.test(encoded)) {
+    encoded = encoded.replace(/^data:[^,]*;base64,/i, '')
+  }
+  if (/\s/.test(encoded)) {
+    encoded = encoded.replace(/\s/g, '')
+  }
+  const pad = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0
   if (
     !encoded ||
     !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) ||
-    encoded.replace(/=+$/, '').length % 4 === 1
+    (encoded.length - pad) % 4 === 1
   )
     throw new Error('图片响应包含无效的 Base64 数据')
   const buffer = Buffer.from(encoded, 'base64')
@@ -242,10 +246,10 @@ export async function persistImages(
     let mimeHint: string | null = null
 
     if (url.startsWith('data:')) {
-      const match = /^data:([^;]+);base64,([\s\S]*)$/.exec(url)
-      if (!match) continue
-      mimeHint = match[1]
-      buffer = decodeImageBase64(match[2])
+      const sepIndex = url.indexOf(';base64,')
+      if (sepIndex <= 5 || url.slice(5, sepIndex).includes(';')) continue
+      mimeHint = url.slice(5, sepIndex)
+      buffer = decodeImageBase64(url.slice(sepIndex + 8))
     } else {
       const res = await fetchWithTimeout(url, {}, 30000)
       if (!res.ok) {

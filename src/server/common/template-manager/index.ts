@@ -78,8 +78,8 @@ class TemplateManager {
     }
   }
 
-  public async getTemplates(): Promise<TaskTemplate[]> {
-    const templates = await this.store.read()
+  public async getTemplates(shared = false): Promise<TaskTemplate[]> {
+    const templates = await this.store.read(shared)
     return templates ?? []
   }
 

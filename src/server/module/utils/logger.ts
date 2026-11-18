@@ -13,6 +13,7 @@ const MAX_ROTATED_FILES = 2
 export class Logger extends EventEmitter {
   private id: string
   private logFile: string
+  private writeQueue: Promise<void> = Promise.resolve()
 
   constructor(id: string) {
     super()
@@ -69,10 +70,13 @@ export class Logger extends EventEmitter {
   }
 
   private writeToFile(message: string) {
-    // 异步写入，不阻塞事件循环；轮转检查也异步进行
-    this.rotateIfNeeded()
+    // 异步串行写入，避免并发轮转竞态且不阻塞事件循环
+    this.writeQueue = this.writeQueue
+      .then(() => this.rotateIfNeeded())
       .then(() => fs.appendFile(this.logFile, message + '\n'))
-      .then(() => this.emit('log', message))
+      .then(() => {
+        this.emit('log', message)
+      })
       .catch((error) => console.error('无法写入日志文件:', error))
   }
 
@@ -105,23 +109,21 @@ export class Logger extends EventEmitter {
     try {
       const lines: string[] = []
 
-      // 从轮转文件补充（从新到旧）
+      // 先读当前日志文件
+      if (fs.existsSync(this.logFile)) {
+        const content = fs.readFileSync(this.logFile, 'utf-8')
+        const currentLines = content.trim().split('\n').filter(Boolean)
+        lines.push(...currentLines.slice(-limit))
+      }
+
+      // 不足时从轮转文件补充（从新到旧）
       for (let i = 1; i <= MAX_ROTATED_FILES && lines.length < limit; i++) {
         const rotated = `${this.logFile}.${i}`
         if (!fs.existsSync(rotated)) continue
         const content = fs.readFileSync(rotated, 'utf-8')
         const rotatedLines = content.trim().split('\n').filter(Boolean)
-        lines.unshift(...rotatedLines)
-        if (lines.length > limit) {
-          lines.splice(0, lines.length - limit)
-        }
-      }
-
-      // 读当前日志文件
-      if (fs.existsSync(this.logFile)) {
-        const content = fs.readFileSync(this.logFile, 'utf-8')
-        const currentLines = content.trim().split('\n').filter(Boolean)
-        lines.push(...currentLines)
+        const needed = limit - lines.length
+        lines.unshift(...rotatedLines.slice(-needed))
       }
 
       return lines.slice(-limit)

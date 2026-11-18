@@ -59,6 +59,8 @@ import { t, useAppLanguage } from '../../../i18n'
 import { ImageGroup } from '../../../pages/common/components/ImageGroup'
 import { useGlobalStore } from '../../../store/global'
 import {
+  fetchLocalImageMetadata,
+  getCachedImageMetadata,
   imageOutputFormatLabel,
   localImageVariant,
 } from '../../../utils/imageUrls'
@@ -123,15 +125,17 @@ function TaskImage({
 }) {
   useAppLanguage()
 
+  const metadataUrl = localImageVariant(src, 'metadata')
+  const cachedMetadata = showSize ? getCachedImageMetadata(metadataUrl) : undefined
   const [info, setInfo] = useState<{
     src: string
     width?: number
     height?: number
     bytes?: number
-  } | null>(null)
+  } | null>(() => (cachedMetadata ? { ...cachedMetadata, src } : null))
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null)
-  const metadataUrl = localImageVariant(src, 'metadata')
-  const currentInfo = info?.src === src ? info : null
+  const currentInfo =
+    info?.src === src ? info : cachedMetadata ? { ...cachedMetadata, src } : null
   const format = imageOutputFormatLabel(src)
 
   const handleLoaded = useCallback(
@@ -147,21 +151,22 @@ function TaskImage({
 
   useEffect(() => {
     if (!showSize || loadedSrc !== src || !metadataUrl) return
+    const cached = getCachedImageMetadata(metadataUrl)
+    if (cached) {
+      setInfo({ ...cached, src })
+      return
+    }
 
-    const controller = new AbortController()
-    fetch(metadataUrl, { signal: controller.signal })
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`)
-        }
-        return response.json()
-      })
+    let cancelled = false
+    fetchLocalImageMetadata(metadataUrl)
       .then((metadata) => {
-        if (!controller.signal.aborted) setInfo({ ...metadata, src })
+        if (!cancelled) setInfo({ ...metadata, src })
       })
       .catch(() => {})
 
-    return () => controller.abort()
+    return () => {
+      cancelled = true
+    }
   }, [loadedSrc, showSize, src, metadataUrl])
 
   return (
@@ -387,6 +392,20 @@ export function TaskList({
     message.success(t('已创建重试任务'))
   }
 
+  const folderIdSet = useMemo(
+    () => new Set(folders.map((folder) => folder.id)),
+    [folders],
+  )
+  const folderNameById = useMemo(
+    () => new Map(folders.map((folder) => [folder.id, folder.name])),
+    [folders],
+  )
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const downloadedIdSet = useMemo(
+    () => new Set(downloadedIds || []),
+    [downloadedIds],
+  )
+
   const gptImageTasks = useMemo(
     () =>
       tasks
@@ -396,16 +415,30 @@ export function TaskList({
             (task.rawTemplate?.usageType === 'image' ||
               task.rawTemplate?.usageType === 'chat-image'),
         )
-        .map((task) => ({
-          ...task,
-          outputUrls: task.outputUrls
-            ? task.outputUrls
-            : task.outputUrl
-              ? [task.outputUrl]
-              : [],
-        })),
+        .map((task) =>
+          Array.isArray(task.outputUrls)
+            ? (task as Task & { outputUrls: string[] })
+            : {
+                ...task,
+                outputUrls: task.outputUrl ? [task.outputUrl] : [],
+              },
+        ),
     [tasks, panelMode],
   )
+
+  const tasksByFolderId = useMemo(() => {
+    const map = new Map<string, typeof gptImageTasks>()
+    for (const task of gptImageTasks) {
+      if (!task.folderId) continue
+      let list = map.get(task.folderId)
+      if (!list) {
+        list = []
+        map.set(task.folderId, list)
+      }
+      list.push(task)
+    }
+    return map
+  }, [gptImageTasks])
 
   const searchedTasks = useMemo(() => {
     const keyword = searchText.trim().toLocaleLowerCase('zh-CN')
@@ -416,7 +449,7 @@ export function TaskList({
             task.rawTemplate?.prompt,
             task.originalPrompt,
             task.rawTemplate?.folder,
-            folders.find((folder) => folder.id === task.folderId)?.name,
+            task.folderId ? folderNameById.get(task.folderId) : undefined,
             task.endpointName,
             task.status,
           ].some((value) =>
@@ -432,16 +465,16 @@ export function TaskList({
       getTitle: (task) =>
         task.rawTemplate?.title || task.rawTemplate?.prompt || '',
     })
-  }, [gptImageTasks, searchText, sortMode, folders])
+  }, [gptImageTasks, searchText, sortMode, folderNameById])
 
   const filteredTasks = useMemo(
     () =>
       searchedTasks.filter((task) =>
         folderId
           ? task.folderId === folderId
-          : !folders.some((folder) => folder.id === task.folderId),
+          : !task.folderId || !folderIdSet.has(task.folderId),
       ),
-    [searchedTasks, folderId, folders],
+    [searchedTasks, folderId, folderIdSet],
   )
   useLayoutEffect(() => {
     if (!active || !infiniteScroll || !filteredTasks.length) return
@@ -536,18 +569,25 @@ export function TaskList({
     getScrollElement: () => virtualScrollElement,
     enabled: active && infiniteScroll && Boolean(virtualScrollElement),
   })
-  const visibleFolders = folderId
-    ? []
-    : folders
-        .filter(
-          (folder) =>
-            !searchText.trim() ||
-            folder.name
-              .toLocaleLowerCase()
-              .includes(searchText.trim().toLocaleLowerCase()) ||
-            searchedTasks.some((task) => task.folderId === folder.id),
+  const visibleFolders = useMemo(() => {
+    if (folderId) return []
+    const keyword = searchText.trim().toLocaleLowerCase()
+    const matchedFolderIds = keyword
+      ? new Set(
+          searchedTasks.flatMap((task) =>
+            task.folderId ? [task.folderId] : [],
+          ),
         )
-        .sort((a, b) => a.name.localeCompare(b.name))
+      : undefined
+    return folders
+      .filter(
+        (folder) =>
+          !keyword ||
+          folder.name.toLocaleLowerCase().includes(keyword) ||
+          matchedFolderIds!.has(folder.id),
+      )
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }, [folderId, folders, searchText, searchedTasks])
 
   const handleMove = async (ids: string[], targetFolderId: string) => {
     setMoving(true)
@@ -1052,12 +1092,15 @@ export function TaskList({
             disabled={!filteredTasks.length}
             onClick={() => {
               const scope = new Set(filteredTasks.map((task) => task.id))
-              setSelectedIds((ids) => [
-                ...ids.filter((id) => !scope.has(id)),
-                ...filteredTasks
-                  .filter((task) => !ids.includes(task.id))
-                  .map((task) => task.id),
-              ])
+              setSelectedIds((ids) => {
+                const currentSelected = new Set(ids)
+                return [
+                  ...ids.filter((id) => !scope.has(id)),
+                  ...filteredTasks
+                    .filter((task) => !currentSelected.has(task.id))
+                    .map((task) => task.id),
+                ]
+              })
             }}
           >
             {t('反选')}
@@ -1125,7 +1168,7 @@ export function TaskList({
         <div className="task-list-folder-actions">
           {currentFolder && (
             <TaskListDownloadButton
-              tasks={gptImageTasks.filter((task) => task.folderId === folderId)}
+              tasks={tasksByFolderId.get(folderId) ?? []}
               folders={folders}
               folder={currentFolder}
               downloadedIds={downloadedIds || []}
@@ -1187,9 +1230,7 @@ export function TaskList({
               <TaskFolderCard
                 key={folder.id}
                 folder={folder}
-                tasks={gptImageTasks.filter(
-                  (task) => task.folderId === folder.id,
-                )}
+                tasks={tasksByFolderId.get(folder.id) ?? []}
                 folders={folders}
                 downloadedIds={downloadedIds || []}
                 setDownloadedIds={setDownloadedIds}
@@ -1259,7 +1300,7 @@ export function TaskList({
                     const active = task.id === selectedTaskId
                     const reviewing =
                       managementMode && task.id === reviewedTaskId
-                    const selected = selectedIds.includes(task.id)
+                    const selected = selectedIdSet.has(task.id)
                     if (task.video) return <div key={task.id} className="w-full">
                       {selectionMode && <Checkbox checked={selected} onChange={() => toggleTaskSelection(task.id)}>{t('选择任务')}</Checkbox>}
                       <VideoTaskCard task={task} onRefill={() => handleRefill(task)} />
@@ -1419,6 +1460,7 @@ export function TaskList({
                                 <TaskItemTags
                                   task={task}
                                   downloadedIds={downloadedIds || []}
+                                  downloaded={downloadedIdSet.has(task.id)}
                                   compact={panelMode || managementMode}
                                   dense={panelMode}
                                   showEndpoint={!panelMode}
@@ -1581,10 +1623,11 @@ export function TaskList({
                                         <TaskItemDownloadButton
                                           taskId={task.id}
                                           folder={
-                                            folders.find(
-                                              (folder) =>
-                                                folder.id === task.folderId,
-                                            )?.name
+                                            task.folderId
+                                              ? folderNameById.get(
+                                                  task.folderId,
+                                                )
+                                              : undefined
                                           }
                                           outputUrls={task.outputUrls}
                                           fileName={
@@ -1596,7 +1639,7 @@ export function TaskList({
                                           createdAt={task.createdAt}
                                           onDownloaded={() => {
                                             if (
-                                              !downloadedIds?.includes(task.id)
+                                              !downloadedIdSet.has(task.id)
                                             ) {
                                               setDownloadedIds([
                                                 ...(downloadedIds || []),
@@ -1841,7 +1884,7 @@ export function TaskList({
           onAfterClose={scrollToReviewedTask}
           selectionMode={selectionMode}
           selected={Boolean(
-            reviewImage && selectedIds.includes(reviewImage.taskId),
+            reviewImage && selectedIdSet.has(reviewImage.taskId),
           )}
           canDelete={Boolean(currentReviewTask) && !reviewOrphaned}
           canAddToTemplate={canAddCurrentReviewToTemplate && !reviewOrphaned}

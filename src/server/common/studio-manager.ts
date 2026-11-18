@@ -76,9 +76,9 @@ export class StudioManager {
     return next
   }
 
-  private async read(): Promise<StudioState> {
+  private async read(shared = false): Promise<StudioState> {
     await fs.ensureDir(this.files)
-    const state = await this.store.read()
+    const state = await this.store.read(shared)
     if (state) return state
     if (await fs.pathExists(path.join(this.root, 'index.json')))
       throw new Error('暂存台索引无法读取，已保留文件，请检查服务日志')
@@ -96,8 +96,8 @@ export class StudioManager {
     return item
   }
 
-  list() {
-    return this.run(async () => (await this.read()).items)
+  list(shared = false) {
+    return this.run(async () => (await this.read(shared)).items)
   }
 
   file(id: string) {
@@ -271,7 +271,7 @@ export class StudioManager {
 
   fromTask(taskId: string, imageIndex: number, addedFromTask = false) {
     return this.run(async () => {
-      const task = (await taskManager.getTasks()).find(
+      const task = (await taskManager.getTasks(true)).find(
         (entry) => entry.id === taskId,
       )
       if (!task) throw new Error('原任务不存在')
@@ -430,7 +430,7 @@ export class StudioManager {
       const item = this.find(state, id)
       if (item.format === 'psd')
         throw new Error('任务列表保存图片，请先保存 PNG 成图')
-      const tasks = await taskManager.getTasks()
+      const tasks = await taskManager.getTasks(true)
       const existing = tasks.find((task) => task.studioItemId === id)
       if (existing) return { taskId: existing.id }
       const filename = `studio-${uuidv4()}.${extension(item.format)}`

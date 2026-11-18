@@ -50,6 +50,22 @@ export interface Task {
   [key: string]: any
 }
 
+function cleanClone<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item === undefined ? null : cleanClone(item),
+    ) as unknown as T
+  }
+  if (!value || typeof value !== 'object') return value
+  const out: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (item !== undefined) {
+      out[key] = cleanClone(item)
+    }
+  }
+  return out as T
+}
+
 export class TaskManager extends EventEmitter {
   private dataDir: string
   private tasksDbPath: string
@@ -120,8 +136,8 @@ export class TaskManager extends EventEmitter {
     return tasks ?? []
   }
 
-  public async getFolders(): Promise<TaskFolder[]> {
-    return (await this.folderStore.read()) ?? []
+  public async getFolders(shared = false): Promise<TaskFolder[]> {
+    return (await this.folderStore.read(shared)) ?? []
   }
 
   // Serialize folder membership changes with creation/removal of folders.
@@ -135,28 +151,31 @@ export class TaskManager extends EventEmitter {
     return this.withFolders(async () => {
       const normalizedName = taskFolderNameSchema.parse(name)
       let folder!: TaskFolder
-      await this.folderStore.mutate((list) => {
-        if (
-          list.some(
-            (item) =>
-              item.id !== id &&
-              item.name.toLocaleLowerCase() ===
-                normalizedName.toLocaleLowerCase(),
-          )
-        ) {
-          throw new Error('文件夹已存在')
-        }
-        if (id) {
-          const index = list.findIndex((item) => item.id === id)
-          if (index < 0) throw new Error('文件夹不存在')
-          folder = { id, name: normalizedName }
-          list[index] = folder
-        } else {
+      await this.folderStore.mutate(
+        (list) => {
+          if (
+            list.some(
+              (item) =>
+                item.id !== id &&
+                item.name.toLocaleLowerCase() ===
+                  normalizedName.toLocaleLowerCase(),
+            )
+          ) {
+            throw new Error('文件夹已存在')
+          }
+          if (id) {
+            const index = list.findIndex((item) => item.id === id)
+            if (index < 0) throw new Error('文件夹不存在')
+            folder = { id, name: normalizedName }
+            const next = [...list]
+            next[index] = folder
+            return next
+          }
           folder = { id: uuidv4(), name: normalizedName }
-          list.push(folder)
-        }
-        return list
-      })
+          return [...list, folder]
+        },
+        { copyOnWrite: true },
+      )
       await this.notifyTasksUpdate()
       return folder
     })
@@ -164,18 +183,23 @@ export class TaskManager extends EventEmitter {
 
   public async deleteFolder(id: string): Promise<void> {
     return this.withFolders(async () => {
-      if (!(await this.getFolders()).some((folder) => folder.id === id))
+      if (!(await this.getFolders(true)).some((folder) => folder.id === id))
         throw new Error('文件夹不存在')
       // Preserve tasks and images; if catalog writing fails, an empty folder remains.
-      await this.store.mutate((list) =>
-        list.map((task) => {
-          if (task.folderId !== id) return task
-          const { folderId, ...rest } = task
-          return rest
-        }),
+      await this.store.mutate(
+        (list) => {
+          if (!list.some((task) => task.folderId === id)) return list
+          return list.map((task) => {
+            if (task.folderId !== id) return task
+            const { folderId, ...rest } = task
+            return rest
+          })
+        },
+        { copyOnWrite: true },
       )
-      await this.folderStore.mutate((list) =>
-        list.filter((folder) => folder.id !== id),
+      await this.folderStore.mutate(
+        (list) => list.filter((folder) => folder.id !== id),
+        { copyOnWrite: true },
       )
       await this.notifyTasksUpdate()
     })
@@ -185,22 +209,27 @@ export class TaskManager extends EventEmitter {
     return this.withFolders(async () => {
       if (
         folderId &&
-        !(await this.getFolders()).some((folder) => folder.id === folderId)
+        !(await this.getFolders(true)).some((folder) => folder.id === folderId)
       )
         throw new Error('文件夹不存在')
       const selected = new Set(ids)
       let count = 0
-      const tasks = await this.store.mutate((list) => {
-        // Validate the entire batch before writing so a stale selection cannot partially move.
-        const existing = new Set(list.map((task) => task.id))
-        if ([...selected].some((id) => !existing.has(id)))
-          throw new Error('任务不存在')
-        return list.map((task) => {
-          if (!selected.has(task.id)) return task
-          count++
-          return { ...task, folderId: folderId || undefined }
-        })
-      })
+      const tasks = await this.store.mutate(
+        (list) => {
+          // Validate the entire batch before writing so a stale selection cannot partially move.
+          const existing = new Set(list.map((task) => task.id))
+          if ([...selected].some((id) => !existing.has(id)))
+            throw new Error('任务不存在')
+          return list.map((task) => {
+            if (!selected.has(task.id)) return task
+            count++
+            if (folderId) return { ...task, folderId }
+            const { folderId: _removed, ...rest } = task
+            return rest
+          })
+        },
+        { copyOnWrite: true },
+      )
       await this.notifyTasksUpdate(tasks)
       return count
     })
@@ -208,7 +237,11 @@ export class TaskManager extends EventEmitter {
 
   public async addCompletedTask(task: Task): Promise<void> {
     if (task.status !== 'completed') throw new Error('只能归档已完成的作品')
-    const tasks = await withImageLifecycle(() => this.store.mutate((list) => [...list, task]))
+    const tasks = await withImageLifecycle(() =>
+      this.store.mutate((list) => [...list, cleanClone(task)], {
+        copyOnWrite: true,
+      }),
+    )
     this.notifyTasksUpdate(tasks)
   }
 
@@ -223,31 +256,60 @@ export class TaskManager extends EventEmitter {
         if (path.dirname(resolved) !== root || (await fs.lstat(file)).isSymbolicLink()) throw new Error('参考图路径无效')
         const info = await fs.stat(file)
         if (!info.isFile() || info.size > 16 * 1024 * 1024) throw new Error('参考图不能超过 16 MiB')
-        const bytes = await fs.readFile(file)
-        const png = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-        const jpeg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255
-        const webp = bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP'
+        const handle = await fs.promises.open(file, 'r')
+        const bytes = Buffer.alloc(12)
+        let bytesRead = 0
+        try {
+          const readResult = await handle.read(bytes, 0, 12, 0)
+          bytesRead = readResult.bytesRead
+        } finally {
+          await handle.close()
+        }
+        const header = bytes.subarray(0, bytesRead)
+        const png = header.length >= 8 && header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+        const jpeg = header.length >= 3 && header[0] === 255 && header[1] === 216 && header[2] === 255
+        const webp = header.length >= 12 && header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP'
         if (!png && !jpeg && !webp) throw new Error('视频参考图必须是 PNG、JPEG 或 WebP')
       }
-      const tasks = await this.store.mutate((list) => {
-        if (list.some((item) => item.id === task.id)) throw new Error('任务编号已存在')
-        return [...list, task]
-      })
+      const tasks = await this.store.mutate(
+        (list) => {
+          if (list.some((item) => item.id === task.id)) throw new Error('任务编号已存在')
+          return [...list, cleanClone(task)]
+        },
+        { copyOnWrite: true },
+      )
       await this.notifyTasksUpdate(tasks)
     })
   }
 
   /** Atomic video updates prevent retrieval progress from overwriting generation state. */
   public async mutateVideoTask(id: string, mutate: (video: VideoTask) => void): Promise<void> {
-    const tasks = await this.store.mutate((list) => list.map((task) => {
-      if (task.id !== id || !task.video) return task
-      mutate(task.video)
-      const state = task.video.generationStatus
-      return { ...task, status: state === 'succeeded' ? 'completed' as const :
-        state === 'failed' || state === 'cancelled' ? 'failed' as const :
-          state === 'queued' ? 'pending' as const : 'running' as const,
-        error: task.video.error }
-    }))
+    const tasks = await this.store.mutate(
+      (list) => {
+        const index = list.findIndex((task) => task.id === id && task.video)
+        if (index === -1) return list
+        const task = list[index]
+        const video = cleanClone(task.video!)
+        mutate(video)
+        const state = video.generationStatus
+        const next = [...list]
+        next[index] = cleanClone({
+          ...task,
+          video,
+          status:
+            state === 'succeeded'
+              ? ('completed' as const)
+              : state === 'failed' || state === 'cancelled'
+                ? ('failed' as const)
+                : state === 'queued'
+                  ? ('pending' as const)
+                  : ('running' as const),
+          error: video.error,
+        })
+        return next
+      },
+      { copyOnWrite: true },
+    )
     await this.notifyTasksUpdate(tasks)
   }
 
@@ -258,53 +320,60 @@ export class TaskManager extends EventEmitter {
   ): Promise<void> {
     return withImageLifecycle(() => this.withFolders(async () => {
       const addedFolderIds = new Set(folders.map((folder) => folder.id))
-      await this.folderStore.mutate((list) => {
-        if (
-          folders.some((folder) =>
-            list.some(
-              (item) =>
-                item.id === folder.id ||
-                item.name.toLocaleLowerCase() ===
-                  folder.name.toLocaleLowerCase(),
-            ),
+      await this.folderStore.mutate(
+        (list) => {
+          if (
+            folders.some((folder) =>
+              list.some(
+                (item) =>
+                  item.id === folder.id ||
+                  item.name.toLocaleLowerCase() ===
+                    folder.name.toLocaleLowerCase(),
+              ),
+            )
           )
-        )
-          throw new Error('恢复文件夹编号冲突，请重试')
-        const availableIds = new Set(
-          [...list, ...folders].map((folder) => folder.id),
-        )
-        if (
-          tasks.some(
-            (task) => task.folderId && !availableIds.has(task.folderId),
+            throw new Error('恢复文件夹编号冲突，请重试')
+          const availableIds = new Set(
+            [...list, ...folders].map((folder) => folder.id),
           )
-        )
-          throw new Error('文件夹不存在')
-        return [...list, ...folders]
-      })
+          if (
+            tasks.some(
+              (task) => task.folderId && !availableIds.has(task.folderId),
+            )
+          )
+            throw new Error('文件夹不存在')
+          return [...list, ...cleanClone(folders)]
+        },
+        { copyOnWrite: true },
+      )
       try {
-        const restored = await this.store.mutate((list) => {
-          const ids = new Set(list.map((task) => task.id))
-          if (tasks.some((task) => ids.has(task.id)))
-            throw new Error('恢复任务编号冲突，请重试')
-          return [...list, ...tasks]
-        })
+        const restored = await this.store.mutate(
+          (list) => {
+            const ids = new Set(list.map((task) => task.id))
+            if (tasks.some((task) => ids.has(task.id)))
+              throw new Error('恢复任务编号冲突，请重试')
+            return [...list, ...cleanClone(tasks)]
+          },
+          { copyOnWrite: true },
+        )
         await this.notifyTasksUpdate(restored)
       } catch (error) {
-        await this.folderStore.mutate((list) =>
-          list.filter((folder) => !addedFolderIds.has(folder.id)),
+        await this.folderStore.mutate(
+          (list) => list.filter((folder) => !addedFolderIds.has(folder.id)),
+          { copyOnWrite: true },
         )
         throw error
       }
     }))
   }
 
-  public getBackupSnapshot(): Promise<{
+  public getBackupSnapshot(shared = false): Promise<{
     tasks: Task[]
     folders: TaskFolder[]
   }> {
     return this.withFolders(async () => ({
-      tasks: await this.getTasks(),
-      folders: await this.getFolders(),
+      tasks: await this.getTasks(shared),
+      folders: await this.getFolders(shared),
     }))
   }
 
@@ -321,12 +390,12 @@ export class TaskManager extends EventEmitter {
       if (generationSignal()) await assertInputImagesExist(options.template.images)
       if (
         options.folderId &&
-        !(await this.getFolders()).some(
+        !(await this.getFolders(true)).some(
           (folder) => folder.id === options.folderId,
         )
       )
         throw new Error('文件夹不存在')
-      const newTask: Task = {
+      const newTask: Task = cleanClone({
         id: uuidv4(),
         folderId: options.folderId || undefined,
         rawTemplate: options.template,
@@ -339,12 +408,12 @@ export class TaskManager extends EventEmitter {
           : {}),
         status: 'pending',
         createdAt: Date.now(),
-      }
-
-      const tasks = await this.store.mutate((list) => {
-        list.push(newTask)
-        return list
       })
+
+      const tasks = await this.store.mutate(
+        (list) => [...list, newTask],
+        { copyOnWrite: true },
+      )
       registerGenerationTask(newTask.id)
       this.notifyTasksUpdate(tasks)
       return newTask
@@ -361,9 +430,10 @@ export class TaskManager extends EventEmitter {
   public async deleteTasks(ids: string[], keepImage = false): Promise<number> {
     const selected = new Set(ids)
     if (!selected.size) throw new Error('请先选择要删除的任务')
-    const existing = new Set((await this.getTasks()).map((task) => task.id))
+    const currentTasks = await this.getTasks(true)
+    const existing = new Set(currentTasks.map((task) => task.id))
     if ([...selected].some((id) => !existing.has(id))) throw new Error('任务不存在')
-    if ((await this.getTasks()).some((task) => selected.has(task.id) && task.video)) {
+    if (currentTasks.some((task) => selected.has(task.id) && task.video)) {
       const { videoManager } = await import('../../module/video/manager')
       await videoManager.beforeDelete([...selected], !keepImage)
     }
@@ -371,11 +441,15 @@ export class TaskManager extends EventEmitter {
     await Promise.all([...selected].map(cancelGenerationTask))
     return withImageLifecycle(async () => {
       let removed: Task[] = []
-      const tasks = await this.store.mutate((list) => {
-        // A concurrent delete may already have removed a validated task.
-        removed = list.filter((task) => selected.has(task.id))
-        return list.filter((task) => !selected.has(task.id))
-      })
+      const tasks = await this.store.mutate(
+        (list) => {
+          // A concurrent delete may already have removed a validated task.
+          removed = list.filter((task) => selected.has(task.id))
+          if (!removed.length) return list
+          return list.filter((task) => !selected.has(task.id))
+        },
+        { copyOnWrite: true },
+      )
       await this.notifyTasksUpdate(tasks)
       if (!keepImage) {
         const urls = [...new Set(removed.flatMap((task) => task.outputUrls ?? (task.outputUrl ? [task.outputUrl] : [])))]
@@ -393,39 +467,45 @@ export class TaskManager extends EventEmitter {
     try {
       let outputUrl: string | undefined
       let error: string | undefined
-      const tasks = await this.store.mutate((list) => {
-        const task = list.find((item) => item.id === id)
-        if (!task) {
-          error = 'Task not found'
-          return list
-        }
+      const tasks = await this.store.mutate(
+        (list) => {
+          const taskIndex = list.findIndex((item) => item.id === id)
+          if (taskIndex === -1) {
+            error = 'Task not found'
+            return list
+          }
+          const task = list[taskIndex]
 
-        const outputUrls = task.outputUrls
-          ? [...task.outputUrls]
-          : task.outputUrl
-            ? [task.outputUrl]
-            : []
-        if (
-          !Number.isInteger(imageIndex) ||
-          imageIndex < 0 ||
-          imageIndex >= outputUrls.length
-        ) {
-          error = 'Task image not found'
-          return list
-        }
-        if (outputUrls.length <= 1) {
-          error = 'Cannot remove the only image from a task'
-          return list
-        }
+          const outputUrls = task.outputUrls
+            ? [...task.outputUrls]
+            : task.outputUrl
+              ? [task.outputUrl]
+              : []
+          if (
+            !Number.isInteger(imageIndex) ||
+            imageIndex < 0 ||
+            imageIndex >= outputUrls.length
+          ) {
+            error = 'Task image not found'
+            return list
+          }
+          if (outputUrls.length <= 1) {
+            error = 'Cannot remove the only image from a task'
+            return list
+          }
 
-        outputUrl = outputUrls[imageIndex]
-        outputUrls.splice(imageIndex, 1)
-        task.outputUrls = outputUrls
-        if (task.outputUrl !== undefined) {
-          task.outputUrl = outputUrls[0]
-        }
-        return list
-      })
+          outputUrl = outputUrls[imageIndex]
+          outputUrls.splice(imageIndex, 1)
+          const next = [...list]
+          next[taskIndex] = {
+            ...task,
+            outputUrls,
+            ...(task.outputUrl !== undefined ? { outputUrl: outputUrls[0] } : {}),
+          }
+          return next
+        },
+        { copyOnWrite: true },
+      )
 
       if (error || !outputUrl) {
         return { success: false, error: error || 'Task image not found' }
@@ -464,19 +544,23 @@ export class TaskManager extends EventEmitter {
   ): Promise<boolean> {
     return withImageLifecycle(async () => {
       if (updates.outputUrls || updates.status === 'completed') checkGenerationCancelled()
-    let found = false
-    const tasks = await this.store.mutate((list) => {
-      const index = list.findIndex((t) => t.id === id)
-      if (index === -1) return list
-      found = true
-      list[index] = { ...list[index], ...updates }
-      return list
-    })
+      let found = false
+      const tasks = await this.store.mutate(
+        (list) => {
+          const index = list.findIndex((t) => t.id === id)
+          if (index === -1) return list
+          found = true
+          const next = [...list]
+          next[index] = cleanClone({ ...list[index], ...updates })
+          return next
+        },
+        { copyOnWrite: true },
+      )
 
-    if (found) {
-      this.notifyTasksUpdate(tasks)
-    }
-    return found
+      if (found) {
+        this.notifyTasksUpdate(tasks)
+      }
+      return found
     })
   }
 
@@ -486,16 +570,21 @@ export class TaskManager extends EventEmitter {
     error?: string,
   ): Promise<boolean> {
     let found = false
-    const tasks = await this.store.mutate((list) => {
-      const index = list.findIndex((t) => t.id === id)
-      if (index === -1) return list
-      found = true
-      list[index].status = status
-      if (error) {
-        list[index].error = error
-      }
-      return list
-    })
+    const tasks = await this.store.mutate(
+      (list) => {
+        const index = list.findIndex((t) => t.id === id)
+        if (index === -1) return list
+        found = true
+        const next = [...list]
+        next[index] = {
+          ...list[index],
+          status,
+          ...(error ? { error } : {}),
+        }
+        return next
+      },
+      { copyOnWrite: true },
+    )
 
     if (found) {
       this.notifyTasksUpdate(tasks)

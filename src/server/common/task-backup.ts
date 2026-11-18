@@ -18,6 +18,7 @@ import {
   TASK_BACKUP_STREAM_MAX_BYTES,
   TASK_BACKUP_STREAM_MAX_EXPANDED_BYTES,
   taskBackupSchema,
+  visitBackupImageUrls,
   type TaskBackup,
 } from '../../shared/task-backup'
 import type { TaskFolder } from '../../shared/task-folders'
@@ -104,10 +105,9 @@ function validateReferences(backup: TaskBackup) {
     throw new Error('备份缺少任务文件夹')
   if (backup.downloadedTaskIds.some((id) => !taskIds.has(id)))
     throw new Error('备份下载标记无效')
-  mapBackupImageUrls([backup.tasks, backup.studioItems], (url) => {
+  visitBackupImageUrls([backup.tasks, backup.studioItems], (url) => {
     if (!url.startsWith('data:image/') && !assetUrls.has(url))
       throw new Error('备份缺少任务引用的图片')
-    return url
   })
   for (const item of backup.studioItems) {
     if (!assetUrls.has(studioFileUrl(item.id)))
@@ -132,7 +132,7 @@ function buildTaskBackup(
   streaming = false,
 ): Promise<ZipDownloadEntry[]> {
   return exclusive(async () => {
-    const { tasks, folders } = await taskManager.getBackupSnapshot()
+    const { tasks, folders } = await taskManager.getBackupSnapshot(true)
     const backup: TaskBackup = {
       format: 'openlinai.task-list-backup',
       version: 1,
@@ -149,12 +149,11 @@ function buildTaskBackup(
     const urls = new Set<string>()
     const requiredStudioIds = new Set<string>()
     const collect = (value: unknown) => {
-      mapBackupImageUrls(value, (url) => {
-        if (url.startsWith('data:image/')) return url
+      visitBackupImageUrls(value, (url) => {
+        if (url.startsWith('data:image/')) return
         urls.add(url)
         const studioId = studioIdFromUrl(url)
         if (studioId) requiredStudioIds.add(studioId)
-        return url
       })
       walkRecords(value, (record) => {
         if (typeof record.referenceItemId === 'string')
@@ -162,7 +161,7 @@ function buildTaskBackup(
       })
     }
     collect(tasks)
-    const studioItems = await studioManager.list()
+    const studioItems = await studioManager.list(true)
     for (const task of tasks) {
       if (
         task.studioItemId &&

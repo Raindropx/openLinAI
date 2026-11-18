@@ -52,12 +52,13 @@ export function GalleryFooter({
     finally { setPendingBusy(false) }
   }
 
+  const selectedUrlSet = new Set(selectedUrls)
   const currentTabType = getTabType(activeKey)
   const currentTabImages = currentTabType
     ? images.filter((image) => image.type === currentTabType)
     : []
   const selectedCurrentTabUrls = currentTabImages
-    .filter((image) => selectedUrls.includes(image.url))
+    .filter((image) => selectedUrlSet.has(image.url))
     .map((image) => image.url)
 
   const hasSelectedImagesInCurrentTab = selectedCurrentTabUrls.length > 0
@@ -79,16 +80,18 @@ export function GalleryFooter({
       return []
     }
 
-    const targetUrls =
-      selectedCurrentTabUrls.length > 0
-        ? selectedCurrentTabUrls
-        : currentTabImages.map((image) => image.url)
+    if (selectedCurrentTabUrls.length > 0) {
+      return currentTabImages
+        .filter(
+          (image) =>
+            selectedUrlSet.has(image.url) && image.isReferenced === false,
+        )
+        .map((image) => image.url)
+    }
 
-    return targetUrls.filter((url) =>
-      currentTabImages.some(
-        (image) => image.url === url && image.isReferenced === false,
-      ),
-    )
+    return currentTabImages
+      .filter((image) => image.isReferenced === false)
+      .map((image) => image.url)
   }
 
   const handleDeleteImages = () => {

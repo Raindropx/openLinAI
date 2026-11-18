@@ -29,7 +29,7 @@ const idSchema = z.object({ id: z.string().uuid() })
 let activeCloudDownloads = 0
 const inUseVideoEndpoints = async () =>
   new Set(
-    (await taskManager.getTasks()).flatMap((task) =>
+    (await taskManager.getTasks(true)).flatMap((task) =>
       task.video ? [task.video.request.provider] : [],
     ),
   )

@@ -42,12 +42,15 @@ export function TaskListDownloadButton({
   const streamDownloads = gptImageSettings.streamTaskDownloads ?? true
 
   const handleDownloadAll = () => {
+    const downloadedIdSet = includeDownloaded
+      ? undefined
+      : new Set(downloadedIds)
     const tasksToDownload = tasks.filter(
       (t) =>
         t.status === 'completed' &&
         t.outputUrls &&
         t.outputUrls.length > 0 &&
-        (includeDownloaded || !downloadedIds.includes(t.id)),
+        (includeDownloaded || !downloadedIdSet!.has(t.id)),
     )
 
     if (tasksToDownload.length === 0) {
@@ -55,9 +58,15 @@ export function TaskListDownloadButton({
       return
     }
 
+    const folderNameById = new Map(
+      folders.map((folder) => [folder.id, folder.name]),
+    )
     const filesToDownload = tasksToDownload.flatMap((task) => {
       const baseName =
         task.rawTemplate?.title || task.rawTemplate?.prompt || `task_${task.id}`
+      const folderName = task.folderId
+        ? folderNameById.get(task.folderId)
+        : undefined
 
       return task.outputUrls!.map((url, index) => ({
         url,
@@ -66,7 +75,7 @@ export function TaskListDownloadButton({
         id: `${task.id}_${index}`,
         endpointName: task.endpointName,
         createdAt: task.createdAt,
-        folder: folders.find((folder) => folder.id === task.folderId)?.name,
+        folder: folderName,
       }))
     })
 

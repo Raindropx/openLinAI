@@ -31,12 +31,11 @@ export async function changePendingImages(action: 'add' | 'remove', urls: string
       for (const url of urls) {
         if (pattern.test(url)) normalized.push(url)
         else {
-          const { uploadInputImage } = await import('./static')
-          const { getImageMimeType } = await import('../module/gpt-image/image-files')
+          const { uploadInputImageBuffer } = await import('./static')
           const filename = url.slice(url.lastIndexOf('/') + 1)
           const source = path.join(getDataDir(), 'images', 'generated', filename)
           const buffer = await fs.readFile(source)
-          const uploaded = await uploadInputImage(`data:${getImageMimeType(source)};base64,${buffer.toString('base64')}`, { maxDimension: 2048 })
+          const uploaded = await uploadInputImageBuffer(buffer, { maxDimension: 2048 })
           normalized.push(uploaded.url)
         }
       }

@@ -9,7 +9,12 @@ import { useTasks } from '../../../hooks/useTasks'
 import { useThumbnailCacheVersion } from '../../../hooks/useThumbnailCacheVersion'
 import { t, useAppLanguage } from '../../../i18n'
 import { useGlobalStore } from '../../../store/global'
-import { imageThumbnailUrl, localImageVariant } from '../../../utils/imageUrls'
+import {
+  fetchLocalImageMetadata,
+  getCachedImageMetadata,
+  imageThumbnailUrl,
+  localImageVariant,
+} from '../../../utils/imageUrls'
 
 const PAGE_SIZE = 24
 
@@ -31,24 +36,35 @@ function GeneratedImageCard({
   onSend: () => void
 }) {
   const version = useThumbnailCacheVersion()
-  const [loaded, setLoaded] = useState(false)
-  const [info, setInfo] = useState<{
-    width?: number
-    height?: number
-    bytes?: number
-  }>()
   const metadataUrl = localImageVariant(url, 'metadata')
+  const cachedMetadata = getCachedImageMetadata(metadataUrl)
+  const [loaded, setLoaded] = useState(false)
+  const [info, setInfo] = useState<
+    | {
+        width?: number
+        height?: number
+        bytes?: number
+      }
+    | undefined
+  >(() => cachedMetadata)
+  const currentInfo = info ?? cachedMetadata
 
   useEffect(() => {
     if (!loaded || !metadataUrl) return
-    const controller = new AbortController()
-    fetch(metadataUrl, { signal: controller.signal })
-      .then((response) => (response.ok ? response.json() : undefined))
+    const cached = getCachedImageMetadata(metadataUrl)
+    if (cached) {
+      setInfo(cached)
+      return
+    }
+    let cancelled = false
+    fetchLocalImageMetadata(metadataUrl)
       .then((metadata) => {
-        if (!controller.signal.aborted && metadata) setInfo(metadata)
+        if (!cancelled) setInfo(metadata)
       })
       .catch(() => {})
-    return () => controller.abort()
+    return () => {
+      cancelled = true
+    }
   }, [loaded, metadataUrl])
 
   return (
@@ -75,9 +91,9 @@ function GeneratedImageCard({
             }
           }}
         />
-        {info?.width && info.height ? (
+        {currentInfo?.width && currentInfo.height ? (
           <span className="studio-item-resolution">
-            {info.width}×{info.height}
+            {currentInfo.width}×{currentInfo.height}
           </span>
         ) : null}
       </button>
@@ -89,9 +105,9 @@ function GeneratedImageCard({
           <Tag color="blue">{t('来自任务')}</Tag>
           {endpoint && <Tag>{endpoint}</Tag>}
         </div>
-        {info?.bytes !== undefined && (
+        {currentInfo?.bytes !== undefined && (
           <span className="studio-item-size">
-            {(info.bytes / 1024 / 1024).toFixed(2)} MiB
+            {(currentInfo.bytes / 1024 / 1024).toFixed(2)} MiB
           </span>
         )}
         <div className="studio-item-actions">
@@ -126,13 +142,17 @@ export function GeneratedImageShelf({
     setSelectedId(undefined)
     setPreview(undefined)
   }, [folderId])
+  const folderIdSet = useMemo(
+    () => new Set(folders.map((folder) => folder.id)),
+    [folders],
+  )
   const images = useMemo(
     () =>
       tasks
         .filter((task) =>
           folderId
             ? task.folderId === folderId
-            : !folders.some((folder) => folder.id === task.folderId),
+            : !task.folderId || !folderIdSet.has(task.folderId),
         )
         .flatMap((task) => {
           const urls = task.outputUrls?.length

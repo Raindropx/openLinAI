@@ -12,6 +12,7 @@ import { useThumbnailCacheVersion } from '../../../../hooks/useThumbnailCacheVer
 import { t, useAppLanguage } from '../../../../i18n'
 import { AppThemeProvider } from '../../../../theme'
 import { imageThumbnailUrl } from '../../../../utils/imageUrls'
+import { InfiniteScrollSentinel } from '../InfiniteScrollSentinel'
 import type { GalleryDeleteSuccessPayload } from './Footer'
 import { GalleryFooter } from './Footer'
 import {
@@ -38,6 +39,8 @@ type ImageItem = ImageFile & {
 
 export type GalleryImageSelection = Pick<ImageItem, 'url' | 'type'>
 
+const GALLERY_PAGE_SIZE = 60
+
 const isManagedGalleryUrl = (url: string) => {
   const normalizedUrl = normalizeComparableUrl(url)
   return (
@@ -56,6 +59,7 @@ function GalleryModal({
   const thumbnailVersion = useThumbnailCacheVersion()
 
   const [activeKey, setActiveKey] = useState('pending')
+  const [visibleCount, setVisibleCount] = useState(GALLERY_PAGE_SIZE)
   const { files, refs } = useGalleryResources(visible)
   const { data: pendingUrls } = usePendingImages(visible)
   const imageFiles = files.data
@@ -65,6 +69,10 @@ function GalleryModal({
   const currentActiveKey = activeKey === 'pending' && !pendingUrls.length ? 'recent' : activeKey
   const [selectedUrls, setSelectedUrls] = useState<string[]>([])
   const { recentImages, removeRecentImages } = useRecentImages()
+
+  useEffect(() => {
+    setVisibleCount(GALLERY_PAGE_SIZE)
+  }, [currentActiveKey])
 
   const getComparableImageUrl = (
     type: ImageItem['type'],
@@ -199,67 +207,89 @@ function GalleryModal({
     if (imagesLoadSucceeded) setSelectedUrls((urls) => urls.filter((url) => availableComparableUrlSet.has(normalizeComparableUrl(url))))
   }, [availableComparableUrlSet, imagesLoadSucceeded])
 
+  const inputImageUrls = useMemo(
+    () => images.filter((img) => img.type === 'input').map((img) => img.url),
+    [images],
+  )
+  const generatedImageUrls = useMemo(
+    () =>
+      images.filter((img) => img.type === 'generated').map((img) => img.url),
+    [images],
+  )
+
   const renderImageGrid = (urls: string[]) => {
     if (urls.length === 0) {
       return (
         <div className="p-8 text-center text-slate-400">{t('暂无图片')}</div>
       )
     }
+    const displayedUrls = urls.slice(0, visibleCount)
+    const hasMore = displayedUrls.length < urls.length
     return (
-      <div className="grid max-h-[60vh] grid-cols-3 gap-4 overflow-y-auto p-2 md:grid-cols-4 lg:grid-cols-5">
-        {urls.map((url, i) =>
-          (() => {
-            const order = selectionOrderMap.get(url)
-            const selected = typeof order === 'number'
-            const reference = resolveGalleryReference(
-              url,
-              templateReferencedUrls,
-              taskReferencedUrls,
-            )
+      <div className="max-h-[60vh] overflow-y-auto p-2">
+        <div className="grid grid-cols-3 gap-4 md:grid-cols-4 lg:grid-cols-5">
+          {displayedUrls.map((url, i) =>
+            (() => {
+              const order = selectionOrderMap.get(url)
+              const selected = typeof order === 'number'
+              const reference = resolveGalleryReference(
+                url,
+                templateReferencedUrls,
+                taskReferencedUrls,
+              )
 
-            return (
-              <div
-                key={`${url}-${i}`}
-                className={`relative aspect-square cursor-pointer overflow-hidden rounded-lg border-2 bg-slate-100 transition-all ${
-                  selected
-                    ? 'border-blue-500 shadow-[0_0_0_2px_rgba(59,130,246,0.15)]'
-                    : 'border-transparent hover:border-blue-500'
-                }`}
-                onClick={() => handleSelect(url)}
-              >
-                <img
-                  src={imageThumbnailUrl(url, thumbnailVersion)}
-                  alt="gallery item"
-                  className="h-full w-full object-cover"
-                  loading="lazy"
-                />
-                {referencesReady && reference === 'task' ? (
-                  <div className="absolute top-1 left-1 z-10 rounded bg-blue-500 px-2 py-0.5 text-xs text-white shadow-sm">
-                    {t('已参考')}
-                  </div>
-                ) : (
-                  referencesReady &&
-                  imageByUrl.get(url)?.isReferenced === false && (
-                    <div className="absolute top-1 left-1 z-10 rounded bg-red-500 px-2 py-0.5 text-xs text-white shadow-sm">
-                      {t('无引用')}
-                    </div>
-                  )
-                )}
+              return (
                 <div
-                  className={`absolute inset-0 flex items-center justify-center transition-colors ${
-                    selected ? 'bg-blue-500/45' : 'bg-black/0 hover:bg-black/5'
+                  key={`${url}-${i}`}
+                  className={`relative aspect-square cursor-pointer overflow-hidden rounded-lg border-2 bg-slate-100 transition-all ${
+                    selected
+                      ? 'border-blue-500 shadow-[0_0_0_2px_rgba(59,130,246,0.15)]'
+                      : 'border-transparent hover:border-blue-500'
                   }`}
+                  onClick={() => handleSelect(url)}
                 >
-                  {selected && (
-                    <div className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-sm font-semibold text-blue-600 shadow-sm">
-                      {order}
+                  <img
+                    src={imageThumbnailUrl(url, thumbnailVersion)}
+                    alt="gallery item"
+                    className="h-full w-full object-cover"
+                    loading="lazy"
+                  />
+                  {referencesReady && reference === 'task' ? (
+                    <div className="absolute top-1 left-1 z-10 rounded bg-blue-500 px-2 py-0.5 text-xs text-white shadow-sm">
+                      {t('已参考')}
                     </div>
+                  ) : (
+                    referencesReady &&
+                    imageByUrl.get(url)?.isReferenced === false && (
+                      <div className="absolute top-1 left-1 z-10 rounded bg-red-500 px-2 py-0.5 text-xs text-white shadow-sm">
+                        {t('无引用')}
+                      </div>
+                    )
                   )}
+                  <div
+                    className={`absolute inset-0 flex items-center justify-center transition-colors ${
+                      selected ? 'bg-blue-500/45' : 'bg-black/0 hover:bg-black/5'
+                    }`}
+                  >
+                    {selected && (
+                      <div className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-sm font-semibold text-blue-600 shadow-sm">
+                        {order}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )
+            })(),
+          )}
+        </div>
+        <InfiniteScrollSentinel
+          hasMore={hasMore}
+          onLoadMore={() =>
+            setVisibleCount((prev) =>
+              Math.min(urls.length, prev + GALLERY_PAGE_SIZE),
             )
-          })(),
-        )}
+          }
+        />
       </div>
     )
   }
@@ -305,11 +335,7 @@ function GalleryModal({
                   <Spin />
                 </div>
               ) : (
-                renderImageGrid(
-                  images
-                    .filter((img) => img.type === 'input')
-                    .map((img) => img.url),
-                )
+                renderImageGrid(inputImageUrls)
               ),
           },
           {
@@ -321,11 +347,7 @@ function GalleryModal({
                   <Spin />
                 </div>
               ) : (
-                renderImageGrid(
-                  images
-                    .filter((img) => img.type === 'generated')
-                    .map((img) => img.url),
-                )
+                renderImageGrid(generatedImageUrls)
               ),
           },
         ]}

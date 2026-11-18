@@ -4,9 +4,9 @@ import fs from 'fs-extra'
 import { open } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import path from 'path'
-import { mapBackupImageUrls } from '../../../shared/task-backup'
+import { visitBackupImageUrls } from '../../../shared/task-backup'
 import { activeGeneratedFiles, withImageLifecycle } from '../image-lifecycle'
-import { publishResource } from '../resource-events'
+import { publishResource, resourceRevision } from '../resource-events'
 import type { ThumbnailCacheStatus } from '../../../shared/thumbnail-cache'
 import { readImageHeaderDimensions } from '../../module/gpt-image/generation-metadata'
 import { getDataDir } from '../data-dir'
@@ -118,6 +118,10 @@ async function ensureThumbnail(
 ): Promise<boolean> {
   const pending = thumbnailJobs.get(thumbPath)
   if (pending) return pending
+  const key = path.join(path.dirname(thumbPath), path.parse(thumbPath).name)
+  if (!thumbnailLocks.has(key) && (await fs.pathExists(thumbPath))) {
+    return true
+  }
   const job = withThumbnailLock(thumbPath, async () => {
     if (!(await fs.pathExists(sourcePath))) return false
     if (await fs.pathExists(thumbPath)) return true
@@ -163,6 +167,16 @@ function imageSourcePath(type: ImageDirectoryType, filename: string) {
   return path.join(getImageDirectory(type), filename)
 }
 
+const MAX_IMAGE_INFO_CACHE = 2048
+const imageInfoCache = new Map<
+  string,
+  {
+    mtimeMs: number
+    size: number
+    info: { bytes: number; width?: number; height?: number }
+  }
+>()
+
 /** File size always refers to the original. Unknown dimensions are omitted. */
 export async function getImageInfo(type: ImageDirectoryType, filename: string) {
   const sourcePath = imageSourcePath(type, filename)
@@ -175,31 +189,62 @@ export async function getImageInfo(type: ImageDirectoryType, filename: string) {
   try {
     const stat = await file.stat()
     if (!stat.isFile()) return null
-    const header = Buffer.alloc(Math.min(stat.size, 256 * 1024))
-    const { bytesRead } = await file.read(header, 0, header.length, 0)
-    return {
-      bytes: stat.size,
-      ...readImageHeaderDimensions(header.subarray(0, bytesRead)),
+    const cacheKey = `${type}/${filename}`
+    const cached = imageInfoCache.get(cacheKey)
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      imageInfoCache.delete(cacheKey)
+      imageInfoCache.set(cacheKey, cached)
+      return cached.info
     }
+    const initialLength = Math.min(stat.size, 4096)
+    const initialHeader = Buffer.allocUnsafe(initialLength)
+    const { bytesRead: initialRead } = await file.read(
+      initialHeader,
+      0,
+      initialLength,
+      0,
+    )
+    let dimensions = readImageHeaderDimensions(
+      initialHeader.subarray(0, initialRead),
+    )
+    if (
+      (!dimensions.width || !dimensions.height) &&
+      stat.size > initialLength
+    ) {
+      const fullLength = Math.min(stat.size, 256 * 1024)
+      const fullHeader = Buffer.allocUnsafe(fullLength)
+      const { bytesRead: fullRead } = await file.read(
+        fullHeader,
+        0,
+        fullLength,
+        0,
+      )
+      dimensions = readImageHeaderDimensions(fullHeader.subarray(0, fullRead))
+    }
+    const info = {
+      bytes: stat.size,
+      ...dimensions,
+    }
+    imageInfoCache.delete(cacheKey)
+    imageInfoCache.set(cacheKey, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      info,
+    })
+    if (imageInfoCache.size > MAX_IMAGE_INFO_CACHE) {
+      const oldestKey = imageInfoCache.keys().next().value
+      if (oldestKey !== undefined) imageInfoCache.delete(oldestKey)
+    }
+    return info
   } finally {
     await file.close()
   }
 }
 
-export async function uploadInputImage(
-  image: string,
+export async function uploadInputImageBuffer(
+  buffer: Buffer,
   options?: { maxDimension?: number },
 ) {
-  if (!image.startsWith('data:image')) {
-    throw new Error('Invalid image format')
-  }
-
-  const matches = image.match(/^data:image\/([a-zA-Z0-9]+);base64,(.+)$/)
-  if (!matches) {
-    throw new Error('Invalid base64 image data')
-  }
-
-  const buffer = Buffer.from(matches[2], 'base64')
   if (buffer.length > IMAGE_UPLOAD_MAX_BYTES) {
     throw new ImageUploadTooLargeError()
   }
@@ -220,6 +265,27 @@ export async function uploadInputImage(
   return {
     url: `${INPUT_IMAGES_API_PATH}/${filename}`,
   }
+}
+
+export async function uploadInputImage(
+  image: string,
+  options?: { maxDimension?: number },
+) {
+  if (!image.startsWith('data:image')) {
+    throw new Error('Invalid image format')
+  }
+
+  const sepIndex = image.indexOf(';base64,')
+  if (
+    sepIndex < 0 ||
+    !/^data:image\/[a-zA-Z0-9]+$/.test(image.slice(0, sepIndex)) ||
+    sepIndex + 8 >= image.length
+  ) {
+    throw new Error('Invalid base64 image data')
+  }
+
+  const buffer = Buffer.from(image.slice(sepIndex + 8), 'base64')
+  return uploadInputImageBuffer(buffer, options)
 }
 
 export async function serveImage(
@@ -317,20 +383,21 @@ export async function getReferencedImageFilenames(type: ImageDirectoryType) {
   const referencedImages = new Set<string>()
   const { studioManager } = await import('../studio-manager')
   const { getPendingImages } = await import('../pending-images')
+  const [templates, tasks, studio, pending] = await Promise.all([
+    templateManager.getTemplates(true),
+    taskManager.getTasks(true),
+    studioManager.list(true),
+    getPendingImages(),
+  ])
   // Task snapshots and shelf provenance remain references even without a saved template.
-  mapBackupImageUrls(
-    [
-      await templateManager.getTemplates(),
-      await taskManager.getTasks(),
-      await studioManager.list(),
-      (await getPendingImages()).map((url) => ({ images: [url] })),
-    ],
-    (url) => {
-      const filename = getFilenameFromUrl(type, url)
-      if (filename) referencedImages.add(filename)
-      return url
-    },
-  )
+  visitBackupImageUrls([templates, tasks, studio], (url) => {
+    const filename = getFilenameFromUrl(type, url)
+    if (filename) referencedImages.add(filename)
+  })
+  for (const url of pending) {
+    const filename = getFilenameFromUrl(type, url)
+    if (filename) referencedImages.add(filename)
+  }
   if (type === 'generated') for (const filename of activeGeneratedFiles.keys()) referencedImages.add(filename)
   return referencedImages
 }
@@ -339,13 +406,12 @@ export async function getGalleryReferences() {
   const { studioManager } = await import('../studio-manager')
   const { getPendingImages } = await import('../pending-images')
   const [templates, tasks, studio, pending] = await Promise.all([
-    templateManager.getTemplates(), taskManager.getTasks(), studioManager.list(), getPendingImages(),
+    templateManager.getTemplates(true), taskManager.getTasks(true), studioManager.list(true), getPendingImages(),
   ])
   const collect = (value: unknown) => {
     const urls = new Set<string>()
-    mapBackupImageUrls(value, (url) => {
+    visitBackupImageUrls(value, (url) => {
       urls.add(url.replace(/^https?:\/\/[^/]+/i, '').replace(/^\/api\/static\/(input|generated)\//, '/api/static/images/$1/').split('?')[0].split('#')[0].trim())
-      return url
     })
     return [...urls]
   }
@@ -361,6 +427,8 @@ export async function deleteImageFile(
   const filePath = imageSourcePath(type, filename)
   if (!filePath) throw new Error('Invalid image filename')
   const thumbPath = getThumbnailPath(type, filename)
+  imageInfoCache.delete(`${type}/${filename}`)
+  directoryFileCaches.delete(type)
   await withThumbnailLock(thumbPath, async () => {
     await unlinkIfPresent(filePath)
     // Include old caches left by switching between Sharp and FFmpeg.
@@ -586,13 +654,16 @@ export async function deleteUnreferencedImagesUnlocked(
       }
     }
   } else {
-    const files = await fs.readdir(targetDir)
+    const entries = await fs.readdir(targetDir, { withFileTypes: true })
 
-    for (const file of files) {
-      const filePath = path.join(targetDir, file)
-      const stat = await fs.stat(filePath)
-      if (stat.isFile()) {
-        targetFilenames.add(file)
+    for (const entry of entries) {
+      if (entry.isFile()) {
+        targetFilenames.add(entry.name)
+      } else if (entry.isSymbolicLink()) {
+        const stat = await fs.stat(path.join(targetDir, entry.name)).catch(() => null)
+        if (stat?.isFile()) {
+          targetFilenames.add(entry.name)
+        }
       }
     }
   }
@@ -614,33 +685,73 @@ export async function deleteUnreferencedImagesUnlocked(
   return { deletedCount, skippedCount }
 }
 
+interface DirectoryFileCache {
+  dirMtimeMs: number
+  revision: number
+  mtimeByFile: Map<string, number>
+  list: ListedImageInfo[]
+}
+const directoryFileCaches = new Map<ImageDirectoryType, DirectoryFileCache>()
+
 async function getFilesInfo(
   dir: string,
   apiPath: string,
   type: ImageDirectoryType,
 ): Promise<ListedImageInfo[]> {
-  if (!(await fs.pathExists(dir))) {
+  const dirStat = await fs.stat(dir).catch((error) => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (!dirStat) {
+    directoryFileCaches.delete(type)
     return []
   }
+  const revision = resourceRevision('images')
+  const cached = directoryFileCaches.get(type)
+  if (
+    cached &&
+    cached.dirMtimeMs === dirStat.mtimeMs &&
+    cached.revision === revision
+  ) {
+    return cached.list
+  }
 
-  const files = await fs.readdir(dir)
+  const entries = await fs.readdir(dir, { withFileTypes: true })
+  const prevMtimeByFile = cached?.mtimeByFile
+  const nextMtimeByFile = new Map<string, number>()
   const info: ListedImageInfo[] = []
 
-  for (const file of files) {
-    const filepath = path.join(dir, file)
-    const stat = await fs.stat(filepath)
-
-    if (!stat.isFile()) {
+  for (const entry of entries) {
+    let createdAt: number | undefined
+    if (entry.isFile()) {
+      createdAt = prevMtimeByFile?.get(entry.name)
+      if (createdAt === undefined) {
+        const stat = await fs.stat(path.join(dir, entry.name)).catch(() => null)
+        if (!stat?.isFile()) continue
+        createdAt = stat.mtimeMs
+      }
+    } else if (entry.isSymbolicLink()) {
+      const stat = await fs.stat(path.join(dir, entry.name)).catch(() => null)
+      if (!stat?.isFile()) continue
+      createdAt = stat.mtimeMs
+    } else {
       continue
     }
 
+    nextMtimeByFile.set(entry.name, createdAt)
     info.push({
-      url: `${apiPath}/${file}`,
+      url: `${apiPath}/${entry.name}`,
       type,
-      createdAt: stat.mtimeMs,
+      createdAt,
     })
   }
 
+  directoryFileCaches.set(type, {
+    dirMtimeMs: dirStat.mtimeMs,
+    revision,
+    mtimeByFile: nextMtimeByFile,
+    list: info,
+  })
   return info
 }
 

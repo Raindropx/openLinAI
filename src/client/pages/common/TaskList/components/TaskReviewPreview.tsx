@@ -5,8 +5,10 @@ import {
   FileAddOutlined,
 } from '@ant-design/icons'
 import { Button, Image, Tooltip } from 'antd'
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { t, useAppLanguage } from '../../../../i18n'
+
+const EMPTY_PREVIEW_ITEMS: string[] = []
 
 export interface ReviewImage {
   taskId: string
@@ -147,10 +149,18 @@ export function TaskReviewPreview({
   useAppLanguage()
 
   const open = current >= 0
+  const [closing, setClosing] = useState(false)
   const lastIndexRef = useRef(0)
+  const itemUrls = useMemo(
+    () => (open || closing ? images.map((image) => image.src) : EMPTY_PREVIEW_ITEMS),
+    [images, open, closing],
+  )
 
   useEffect(() => {
-    if (open) lastIndexRef.current = current
+    if (open) {
+      lastIndexRef.current = current
+      setClosing(false)
+    }
   }, [open, current])
 
   useEffect(() => {
@@ -208,7 +218,7 @@ export function TaskReviewPreview({
 
   return (
     <Image.PreviewGroup
-      items={images.map((image) => image.src)}
+      items={itemUrls}
       classNames={{ popup: { root: 'task-review-preview' } }}
       preview={{
         open,
@@ -219,10 +229,16 @@ export function TaskReviewPreview({
           : Math.min(lastIndexRef.current, Math.max(0, images.length - 1)),
         onChange,
         onOpenChange: (nextOpen) => {
-          if (!nextOpen) onClose()
+          if (!nextOpen) {
+            setClosing(true)
+            onClose()
+          }
         },
         afterOpenChange: (nextOpen) => {
-          if (!nextOpen) onAfterClose()
+          if (!nextOpen) {
+            setClosing(false)
+            onAfterClose()
+          }
         },
         actionsRender: (node, { current: index, transform, actions }) => (
           <ReviewSwipeActions

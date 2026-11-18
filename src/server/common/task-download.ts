@@ -76,7 +76,7 @@ export async function prepareTaskDownload(
   language: 'zh-CN' | 'en-US',
 ) {
   findSession('')
-  const { tasks, folders } = await taskManager.getBackupSnapshot()
+  const { tasks, folders } = await taskManager.getBackupSnapshot(true)
   const byId = new Map(tasks.map((task) => [task.id, task]))
   const folderNames = new Map(folders.map((folder) => [folder.id, folder.name]))
   const files: DownloadFileInfo[] = []

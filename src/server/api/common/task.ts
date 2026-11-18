@@ -17,13 +17,13 @@ import {
   streamTaskDownload,
 } from '../../common/task-download'
 import { taskManager } from '../../common/task-manager'
-import { getTaskPage, summarizeTask, taskSnapshot } from '../../common/task-pages'
+import { getTaskPage, taskSnapshot } from '../../common/task-pages'
 
 const taskApi = new Hono()
   .get('/catalog', async (c) => {
     c.header('Cache-Control', 'no-store')
     const snapshot = await taskSnapshot()
-    return c.json({ success: true as const, data: { tasks: snapshot.tasks.map(summarizeTask), folders: snapshot.folders, revision: snapshot.revision } })
+    return c.json({ success: true as const, data: { tasks: snapshot.summaries, folders: snapshot.folders, revision: snapshot.revision } })
   })
   .get('/page', zValidator('query', z.object({
     page: z.coerce.number().int().min(0).default(0), pageSize: z.coerce.number().int().min(1).max(100).default(12),
@@ -189,11 +189,11 @@ const taskApi = new Hono()
   )
   .get('/', async (c) => {
     try {
-      const tasks = await taskManager.getTasks()
+      const tasks = await taskManager.getTasks(true)
       return c.json({
         success: true as const,
         data: tasks,
-        folders: await taskManager.getFolders(),
+        folders: await taskManager.getFolders(true),
       })
     } catch (error: any) {
       return c.json({ success: false as const, error: error.message }, 500)
@@ -204,12 +204,12 @@ const taskApi = new Hono()
       let aborted = false
       // Send initial tasks
       try {
-        const initialTasks = await taskManager.getTasks()
+        const initialTasks = await taskManager.getTasks(true)
         await stream.writeSSE({
           data: JSON.stringify({
             success: true,
             data: initialTasks,
-            folders: await taskManager.getFolders(),
+            folders: await taskManager.getFolders(true),
           }),
           event: 'message',
         })
@@ -228,7 +228,7 @@ const taskApi = new Hono()
             data: JSON.stringify({
               success: true,
               data: tasks,
-              folders: await taskManager.getFolders(),
+              folders: await taskManager.getFolders(true),
             }),
             event: 'message',
           })

@@ -20,9 +20,9 @@ export class SafeJsonStore<T> {
   private epoch = 0
   private reading?: { epoch: number; promise: Promise<T | null> }
 
-  private changed() {
+  private changed(nextCache?: { stamp: string; data: T }) {
     this.epoch++
-    this.cached = undefined
+    this.cached = nextCache
     const resources: Record<string, ResourceName> = {
       'tasks.json': 'tasks', 'task-folders.json': 'tasks',
       'templates.json': 'templates', 'pending-images.json': 'pending-images',
@@ -100,18 +100,35 @@ export class SafeJsonStore<T> {
    * 若文件不存在或损坏，以空数组作为默认值（适用于数组类存储）。
    * 返回修改后的数据，避免调用方重复读取。
    */
-  async mutate(mutator: (data: T) => T): Promise<T> {
+  async mutate(
+    mutator: (data: T) => T,
+    options?: { copyOnWrite?: boolean },
+  ): Promise<T> {
     let result: T
     let thrownError: unknown
+    const copyOnWrite = options?.copyOnWrite === true
     this.writeQueue = this.writeQueue
       .then(async () => {
-        const raw = await this.read()
+        const raw = await this.read(copyOnWrite)
         const current: T = raw === null ? ([] as unknown as T) : raw
         result = mutator(current)
+        if (copyOnWrite && raw !== null && result === raw) {
+          return
+        }
         const tmp = this.filePath + '.tmp'
         await fs.writeFile(tmp, JSON.stringify(result), 'utf-8')
         await fs.rename(tmp, this.filePath)
-        this.changed()
+        let nextCache: { stamp: string; data: T } | undefined
+        if (copyOnWrite) {
+          const stat = await fs.stat(this.filePath).catch(() => null)
+          if (stat) {
+            nextCache = {
+              stamp: `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`,
+              data: result,
+            }
+          }
+        }
+        this.changed(nextCache)
       })
       .catch((e) => {
         thrownError = e

@@ -13,6 +13,7 @@ import {
 interface TaskItemTagsProps {
   task: Task
   downloadedIds: string[]
+  downloaded?: boolean
   compact?: boolean
   dense?: boolean
   showEndpoint?: boolean
@@ -247,6 +248,7 @@ export function TaskItemMetrics({
 export function TaskItemTags({
   task,
   downloadedIds,
+  downloaded,
   compact = false,
   dense = false,
   showEndpoint = true,
@@ -254,6 +256,7 @@ export function TaskItemTags({
   showDuration = false,
 }: TaskItemTagsProps) {
   useAppLanguage()
+  const isDownloaded = downloaded ?? downloadedIds?.includes(task.id)
 
   return (
     <div
@@ -316,7 +319,7 @@ export function TaskItemTags({
               task.providerQuality}
         </Tag>
       )}
-      {downloadedIds?.includes(task.id) ? (
+      {isDownloaded ? (
         <Tag color="cyan">{t('已下载')}</Tag>
       ) : (
         <Tag color="geekblue">{t('未下载')}</Tag>
