@@ -22,6 +22,7 @@ type Generation = {
 }
 const context = new AsyncLocalStorage<Generation>()
 const runs = new Map<string, Generation>()
+export const isGenerationTaskActive = (id: string) => runs.has(id)
 export const activeGeneratedFiles = new Map<string, number>()
 const createdGeneratedFiles = new Set<string>()
 export const generationSignal = () => context.getStore()?.controller.signal

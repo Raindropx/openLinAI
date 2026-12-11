@@ -3,7 +3,7 @@ import fs from 'fs-extra'
 import path from 'path'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
-import { taskManager } from '../../common/task-manager'
+import { taskManager, type Task } from '../../common/task-manager'
 import { TaskTemplate } from '../../common/template-manager'
 import { fetchWithTimeout } from '../utils/fetch'
 import { logger } from '../utils/logger'
@@ -307,6 +307,7 @@ async function runHandleVeniceImageGeneration(options: {
   originalPrompt?: string
   folderId?: string
   writeMetadata?: boolean
+  existingTask?: Task
 }) {
   const {
     apiKey,
@@ -332,7 +333,7 @@ async function runHandleVeniceImageGeneration(options: {
     }
   }
 
-  const task = await taskManager.createTaskFromTemplate({
+  const task = options.existingTask ?? await taskManager.createTaskFromTemplate({
     template,
     source: activeModel,
     size,
@@ -340,6 +341,7 @@ async function runHandleVeniceImageGeneration(options: {
     endpointName,
     originalPrompt,
     folderId: options.folderId,
+    writeMetadata,
   })
   if (!task) {
     return {

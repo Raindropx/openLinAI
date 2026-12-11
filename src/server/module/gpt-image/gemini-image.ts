@@ -5,7 +5,7 @@ import { normalizeGeminiModel } from '../../../shared/gemini'
 import type { GptImageEndpoint } from '../../common/config'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
-import { taskManager } from '../../common/task-manager'
+import { taskManager, type Task } from '../../common/task-manager'
 import type { TaskTemplate } from '../../common/template-manager'
 import { logger } from '../utils/logger'
 import { summarizeProviderImageUsage } from './billing'
@@ -30,6 +30,7 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
   originalPrompt?: string
   folderId?: string
   writeMetadata?: boolean
+  existingTask?: Task
 }) {
   const {
     template, size, quality, endpointName, originalPrompt, writeMetadata = true,
@@ -74,7 +75,7 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
       },
     }
   }
-  const task = await taskManager.createTaskFromTemplate({
+  const task = options.existingTask ?? await taskManager.createTaskFromTemplate({
     template,
     source: model,
     size,
@@ -82,6 +83,7 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
     endpointName,
     originalPrompt,
     folderId: options.folderId,
+    writeMetadata,
   })
   if (!task) return {
     status: 500,

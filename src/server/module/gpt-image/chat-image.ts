@@ -3,7 +3,7 @@ import fs from 'fs-extra'
 import path from 'path'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
-import { taskManager } from '../../common/task-manager'
+import { taskManager, type Task } from '../../common/task-manager'
 import { TaskTemplate } from '../../common/template-manager'
 import { fetchWithTimeout } from '../utils/fetch'
 import { logger } from '../utils/logger'
@@ -185,6 +185,7 @@ async function runHandleChatImageGeneration(options: {
   originalPrompt?: string
   folderId?: string
   writeMetadata?: boolean
+  existingTask?: Task
 }) {
   try {
     const {
@@ -201,7 +202,7 @@ async function runHandleChatImageGeneration(options: {
 
     logger.info(`Generating image via chat-completions: ${model}`)
 
-    const task = await taskManager.createTaskFromTemplate({
+    const task = options.existingTask ?? await taskManager.createTaskFromTemplate({
       template,
       source: model,
       size,
@@ -209,6 +210,7 @@ async function runHandleChatImageGeneration(options: {
       endpointName,
       originalPrompt,
       folderId: options.folderId,
+      writeMetadata,
     })
 
     if (!task) {

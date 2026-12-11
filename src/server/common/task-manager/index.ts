@@ -1,11 +1,11 @@
-import { assertInputImagesExist, generationSignal, cancelGenerationTask, registerGenerationTask, withImageLifecycle, checkGenerationCancelled } from '../image-lifecycle'
+import { assertInputImagesExist, generationSignal, cancelGenerationTask, registerGenerationTask, withImageLifecycle, checkGenerationCancelled, isGenerationTaskActive, withImageGeneration } from '../image-lifecycle'
 import { EventEmitter } from 'events'
 import fs from 'fs-extra'
 import path from 'path'
 import { v4 as uuidv4 } from 'uuid'
 import type { StudioProvenance } from '../../../shared/studio'
-import type { NovelAIGenerationSnapshot } from '../../../shared/studio-generation'
-import type { TaskListActions } from '../../../shared/task-list'
+import type { NovelAIGenerationSnapshot, NovelAIStudioGenerateRequest } from '../../../shared/studio-generation'
+import { taskListActions, type TaskListActions } from '../../../shared/task-list'
 import type { VideoTask } from '../../../shared/video'
 import {
   taskFolderNameSchema,
@@ -45,6 +45,8 @@ export interface Task {
   studioItemId?: string
   studioProvenance?: StudioProvenance
   novelaiSnapshots?: NovelAIGenerationSnapshot[]
+  novelaiRequest?: NovelAIStudioGenerateRequest
+  writeMetadata?: boolean
   /** Lightweight catalog records carry action availability without snapshots. */
   listActions?: TaskListActions
   [key: string]: any
@@ -392,6 +394,8 @@ export class TaskManager extends EventEmitter {
     endpointName?: string
     originalPrompt?: string
     folderId?: string
+    writeMetadata?: boolean
+    novelaiRequest?: NovelAIStudioGenerateRequest
   }): Promise<Task> {
     return withImageLifecycle(() => this.withFolders(async () => {
       if (generationSignal()) await assertInputImagesExist(options.template.images)
@@ -410,6 +414,8 @@ export class TaskManager extends EventEmitter {
         size: options.size,
         quality: options.quality,
         endpointName: options.endpointName,
+        writeMetadata: options.writeMetadata,
+        novelaiRequest: options.novelaiRequest,
         ...(options.originalPrompt !== undefined
           ? { originalPrompt: options.originalPrompt }
           : {}),
@@ -425,6 +431,54 @@ export class TaskManager extends EventEmitter {
       this.notifyTasksUpdate(tasks)
       return newTask
     }))
+  }
+
+  public retryImageTask<T extends { data: { success: boolean; error?: string } }>(
+    id: string,
+    kind: NonNullable<TaskListActions['retryInPlace']>,
+    generate: (task: Task) => Promise<T>,
+  ): Promise<T> {
+    return withImageGeneration(async () => {
+      const task = await withImageLifecycle(() => this.withFolders(async () => {
+        const original = (await this.getTasks(true)).find((item) => item.id === id)
+        if (!original) throw new Error('任务不存在')
+        if (isGenerationTaskActive(id) || taskListActions(original).retryInPlace !== kind)
+          throw new Error('任务当前无法重试')
+        await assertInputImagesExist(original.rawTemplate.images)
+        const next = cleanClone({
+          ...original,
+          status: 'running' as const,
+          error: undefined,
+          duration: undefined,
+          providerQuality: undefined,
+          imageBilling: undefined,
+          gptTokenUsage: undefined,
+          usage: undefined,
+        })
+        const tasks = await this.store.mutate(
+          (list) => list.map((item) => item.id === id ? next : item),
+          { copyOnWrite: true },
+        )
+        registerGenerationTask(id)
+        this.notifyTasksUpdate(tasks)
+        return next
+      }))
+      try {
+        const result = await generate(task)
+        if (!result.data.success) {
+          // Provider handlers usually record the error themselves.
+          const current = (await this.getTasks(true)).find((item) => item.id === id)
+          if (current?.status === 'running')
+            await this.updateTaskStatus(id, 'failed', result.data.error || '生成失败')
+        }
+        return result
+      } catch (error) {
+        const current = (await this.getTasks(true)).find((item) => item.id === id)
+        if (current?.status === 'running')
+          await this.updateTaskStatus(id, 'failed', error instanceof Error ? error.message : String(error))
+        throw error
+      }
+    })
   }
 
   public async deleteTask(id: string, keepImage = false): Promise<{ success: boolean; error?: string }> {
@@ -445,25 +499,30 @@ export class TaskManager extends EventEmitter {
       await videoManager.beforeDelete([...selected], !keepImage)
     }
     // Do not hold the image lock while awaiting generators: they need it to finish.
-    await Promise.all([...selected].map(cancelGenerationTask))
-    return withImageLifecycle(async () => {
-      let removed: Task[] = []
-      const tasks = await this.store.mutate(
-        (list) => {
-          // A concurrent delete may already have removed a validated task.
-          removed = list.filter((task) => selected.has(task.id))
-          if (!removed.length) return list
-          return list.filter((task) => !selected.has(task.id))
-        },
-        { copyOnWrite: true },
-      )
-      await this.notifyTasksUpdate(tasks)
-      if (!keepImage) {
-        const urls = [...new Set(removed.flatMap((task) => task.outputUrls ?? (task.outputUrl ? [task.outputUrl] : [])))]
-        if (urls.length) await deleteUnreferencedImagesUnlocked({ type: 'generated', urls })
-      }
-      return removed.length
-    })
+    for (;;) {
+      await Promise.all([...selected].map(cancelGenerationTask))
+      const count = await withImageLifecycle(async () => {
+        // A retry can claim a task between the cancellation check and acquiring the lock.
+        if (ids.some(isGenerationTaskActive)) return undefined
+        let removed: Task[] = []
+        const tasks = await this.store.mutate(
+          (list) => {
+            // A concurrent delete may already have removed a validated task.
+            removed = list.filter((task) => selected.has(task.id))
+            if (!removed.length) return list
+            return list.filter((task) => !selected.has(task.id))
+          },
+          { copyOnWrite: true },
+        )
+        await this.notifyTasksUpdate(tasks)
+        if (!keepImage) {
+          const urls = [...new Set(removed.flatMap((task) => task.outputUrls ?? (task.outputUrl ? [task.outputUrl] : [])))]
+          if (urls.length) await deleteUnreferencedImagesUnlocked({ type: 'generated', urls })
+        }
+        return removed.length
+      })
+      if (count !== undefined) return count
+    }
   }
 
   public async deleteTaskImage(

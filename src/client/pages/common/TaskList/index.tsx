@@ -294,8 +294,10 @@ export function TaskList({
     pendingActions.current.add(summary.id)
     setLoadingActions((current) => new Map(current).set(summary.id, action))
     try {
-      // Catalog records intentionally omit reference images and provider snapshots.
-      const task = summary.summaryOnly ? await loadTask(summary.id) : summary
+      // In-place retries read the original parameters on the server.
+      const task = summary.summaryOnly && action !== 'retryInPlace'
+        ? await loadTask(summary.id)
+        : summary
       if (!taskListActions(task)[action]) return
       await run(task)
     } catch (error) {
@@ -391,6 +393,22 @@ export function TaskList({
       return
     }
     message.success(t('已创建重试任务'))
+  }
+
+  const handleRetryInPlace = async (task: Task) => {
+    const param = { id: task.id }
+    try {
+      const response = taskListActions(task).retryInPlace === 'novelai'
+        ? await client.api.studio.providers.novelai.retry[':id'].$post({ param })
+        : await client.api.gptImage.retry[':id'].$post({
+            param,
+            json: { language, writeMetadata: gptImageSettings.writeGenerationMetadata },
+          })
+      const result = await response.json()
+      if (!result.success) throw new Error(result.error || '生成失败')
+    } finally {
+      refreshCatalog()
+    }
   }
 
   const folderIdSet = useMemo(
@@ -1386,24 +1404,41 @@ export function TaskList({
                                   : 'h-[130px] w-[100px]'
                             }`}
                           >
-                            {task.status === 'failed' && task.error ? (
+                            {task.status === 'failed' ? (
                               <div className="flex w-full flex-col items-center justify-center p-2">
                                 <span className="mb-1 font-semibold text-red-500">
                                   {t('生成失败')}
                                 </span>
-                                <Tooltip title={task.error}>
-                                  <span
-                                    className="w-full cursor-pointer truncate text-center text-xs text-red-500 transition-colors hover:text-red-400"
-                                    onClick={() => {
-                                      if (task.error) {
-                                        copy(task.error)
-                                        message.success(t('错误信息已复制'))
-                                      }
+                                {task.error && (
+                                  <Tooltip title={task.error}>
+                                    <span
+                                      className="w-full cursor-pointer truncate text-center text-xs text-red-500 transition-colors hover:text-red-400"
+                                      onClick={() => {
+                                        if (task.error) {
+                                          copy(task.error)
+                                          message.success(t('错误信息已复制'))
+                                        }
+                                      }}
+                                    >
+                                      {task.error}
+                                    </span>
+                                  </Tooltip>
+                                )}
+                                {!selectionMode && actions.retryInPlace && (
+                                  <Button
+                                    className="mt-2"
+                                    size="small"
+                                    icon={<RedoOutlined />}
+                                    loading={loadingActions.get(task.id) === 'retryInPlace'}
+                                    disabled={loadingActions.has(task.id)}
+                                    onClick={(event) => {
+                                      event.stopPropagation()
+                                      void runTaskAction(task, 'retryInPlace', handleRetryInPlace)
                                     }}
                                   >
-                                    {task.error}
-                                  </span>
-                                </Tooltip>
+                                    {t('重试')}
+                                  </Button>
+                                )}
                               </div>
                             ) : task.outputUrls.length === 0 ? (
                               <div className="flex w-full flex-col items-center justify-center gap-1 p-2 text-center">

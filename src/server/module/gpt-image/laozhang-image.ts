@@ -9,7 +9,7 @@ import {
 import type { GptImageEndpoint } from '../../common/config'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
-import { taskManager } from '../../common/task-manager'
+import { taskManager, type Task } from '../../common/task-manager'
 import type { TaskTemplate } from '../../common/template-manager'
 import { logger } from '../utils/logger'
 import type { GptImageQuality, GptImageSize } from './enum'
@@ -29,6 +29,7 @@ async function runHandleLaoZhangImageGeneration(
     originalPrompt?: string
     folderId?: string
     writeMetadata?: boolean
+    existingTask?: Task
   },
 ) {
   const {
@@ -42,7 +43,7 @@ async function runHandleLaoZhangImageGeneration(
   const model = normalizeLaoZhangModel(
     template.images.length ? options.editModel || options.model : options.model,
   )
-  const task = await taskManager.createTaskFromTemplate({
+  const task = options.existingTask ?? await taskManager.createTaskFromTemplate({
     template,
     source: model,
     size,
@@ -50,6 +51,7 @@ async function runHandleLaoZhangImageGeneration(
     endpointName,
     originalPrompt,
     folderId: options.folderId,
+    writeMetadata,
   })
   if (!task)
     return {

@@ -17,7 +17,7 @@ import {
 import { publishResource } from '../common/resource-events'
 import { studioManager } from '../common/studio-manager'
 import { studioProviderSettings } from '../common/studio-provider-settings'
-import { taskManager } from '../common/task-manager'
+import { taskManager, type Task } from '../common/task-manager'
 import { INPUT_IMAGES_DIR } from '../common/static'
 import { INPUT_IMAGES_API_PATH } from '../common/static/enum'
 import { handleNovelAIImageGeneration, manualNovelAIInpaintImage } from '../module/gpt-image/novelai-image'
@@ -142,6 +142,58 @@ interface CivitaiApiModel {
     trainedWords?: string[]
     images?: Array<{ url?: string; nsfw?: boolean }>
   }>
+}
+
+async function generateNovelAIStudioImages(
+  input: z.output<typeof novelaiGenerateSchema>,
+  existingTask?: Task,
+) {
+  const { apiKey } = await studioProviderSettings.novelai()
+  const rawItems: StudioItem[] = []
+  const rawWarnings: string[] = []
+  const result = await handleNovelAIImageGeneration({
+    apiKey,
+    baseURL: NOVELAI_IMAGE_API_BASE_URL,
+    model: input.model,
+    endpointName: 'NovelAI Studio',
+    folderId: input.saveToTaskList ? input.folderId : undefined,
+    existingTask,
+    template: existingTask?.rawTemplate ?? {
+      id: uuidv4(),
+      title: input.title || 'NovelAI Studio',
+      prompt: input.prompt,
+      images: input.action === 'generate' ? [] : input.referenceImageUrl ? [input.referenceImageUrl] : [],
+      usageType: 'image',
+      aspectRatio: `${input.width}:${input.height}`,
+      n: input.n,
+      createdAt: Date.now(),
+    },
+    advanced: input,
+    studioRequest: input,
+    onInpaintRawResult: async (buffer, snapshot) => {
+      try {
+        rawItems.push(await studioManager.fromInpaintRaw(buffer, snapshot))
+      } catch {
+        rawWarnings.push('上游原始结果保存失败，合成结果仍已保留')
+      }
+    },
+  })
+  if (!result.data.success) {
+    if (!input.saveToTaskList && result.data.taskId) {
+      await taskManager.deleteTask(result.data.taskId)
+    }
+    throw new Error(result.data.error)
+  }
+  const items = []
+  for (let index = 0; index < result.data.outputUrls.length; index += 1) {
+    items.push(await studioManager.fromTask(result.data.taskId, index))
+  }
+  if (!input.saveToTaskList) {
+    // Shelf copies are durable now; removing the temporary task also removes its generated files.
+    await taskManager.deleteTask(result.data.taskId)
+  }
+  const warning = [result.data.warning, ...new Set(rawWarnings)].filter(Boolean).join('；') || undefined
+  return { success: true as const, data: { items, rawItems, warning } }
 }
 
 const studioApi = new Hono()
@@ -291,59 +343,22 @@ const studioApi = new Hono()
     zValidator('json', novelaiGenerateSchema),
     async (c) => {
       const input = c.req.valid('json')
-      const { apiKey } = await studioProviderSettings.novelai()
-      const rawItems: StudioItem[] = []
-      const rawWarnings: string[] = []
-      const result = await handleNovelAIImageGeneration({
-        apiKey,
-        baseURL: NOVELAI_IMAGE_API_BASE_URL,
-        model: input.model,
-        endpointName: 'NovelAI Studio',
-        folderId: input.saveToTaskList ? input.folderId : undefined,
-        template: {
-          id: uuidv4(),
-          title: input.title || 'NovelAI Studio',
-          prompt: input.prompt,
-          images: input.action === 'generate' ? [] : input.referenceImageUrl ? [input.referenceImageUrl] : [],
-          usageType: 'image',
-          aspectRatio: `${input.width}:${input.height}`,
-          n: input.n,
-          createdAt: Date.now(),
-        },
-        advanced: input,
-        studioRequest: input,
-        onInpaintRawResult: async (buffer, snapshot) => {
-          try {
-            rawItems.push(await studioManager.fromInpaintRaw(buffer, snapshot))
-          } catch {
-            rawWarnings.push('上游原始结果保存失败，合成结果仍已保留')
-          }
-        },
-      })
-      if (!result.data.success) {
-        if (!input.saveToTaskList && result.data.taskId) {
-          await taskManager.deleteTask(result.data.taskId)
-        }
-        throw new Error(result.data.error)
-      }
-      {
-        const items = []
-        for (
-          let index = 0;
-          index < result.data.outputUrls.length;
-          index += 1
-        ) {
-          items.push(await studioManager.fromTask(result.data.taskId, index))
-        }
-        if (items.length === result.data.outputUrls.length && !input.saveToTaskList) {
-          // Shelf copies are durable now; removing the temporary task also removes its generated files.
-          await taskManager.deleteTask(result.data.taskId)
-        }
-        const warning = [result.data.warning, ...new Set(rawWarnings)].filter(Boolean).join('；') || undefined
-        return c.json({ success: true as const, data: { items, rawItems, warning } })
-      }
+      return c.json(await generateNovelAIStudioImages(input))
     },
   )
+  .post('/providers/novelai/retry/:id', zValidator('param', idSchema), async (c) => {
+    const result = await taskManager.retryImageTask(c.req.valid('param').id, 'novelai', async (task) => ({
+      data: await generateNovelAIStudioImages(
+        novelaiGenerateSchema.parse({
+          ...task.novelaiRequest,
+          saveToTaskList: true,
+          folderId: task.folderId,
+        }),
+        task,
+      ),
+    }))
+    return c.json(result.data)
+  })
   .get('/providers/civitai/jobs', async (c) =>
     c.json({ success: true as const, data: await civitaiGenerationManager.list() }),
   )

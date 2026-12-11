@@ -5,7 +5,7 @@ import { validateGptImageOptions } from '../../../shared/gpt-image-options'
 import { isSpicyNanoBanana3, SPICY_NANO_BANANA_3_EDIT, SPICY_NANO_BANANA_3_SVG, type SpicyLora } from '../../../shared/spicyapi'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
-import { taskManager } from '../../common/task-manager'
+import { taskManager, type Task } from '../../common/task-manager'
 import type { TaskTemplate } from '../../common/template-manager'
 import { logger } from '../utils/logger'
 import type { GptImageQuality, GptImageSize } from './enum'
@@ -31,6 +31,7 @@ async function runHandleSpicyImageGeneration(options: {
   originalPrompt?: string
   folderId?: string
   writeMetadata?: boolean
+  existingTask?: Task
   spicyLoras?: SpicyLora[]
   spicySeed?: number
   spicyResolution?: '1k' | '1.5k' | '2k'
@@ -57,7 +58,7 @@ async function runHandleSpicyImageGeneration(options: {
     return { status: 400, data: { success: false as const, error: `[SpicyAPI] ${outputError}` } }
   const svg = output?.outputFormat === 'svg'
   const model = svg ? SPICY_NANO_BANANA_3_SVG : configuredModel
-  const task = await taskManager.createTaskFromTemplate({
+  const task = options.existingTask ?? await taskManager.createTaskFromTemplate({
     template,
     source: model,
     size,
@@ -65,6 +66,7 @@ async function runHandleSpicyImageGeneration(options: {
     endpointName,
     originalPrompt,
     folderId: options.folderId,
+    writeMetadata,
   })
   if (!task)
     return {

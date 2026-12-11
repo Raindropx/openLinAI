@@ -8,14 +8,15 @@ import {
 } from '../../shared/gpt-image-options'
 import { usesLaoZhangImages } from '../../shared/laozhang'
 import { spicyBaseURL } from '../../shared/spicyapi'
-import { getEndpointById } from '../common/config'
+import { getConfig, getEndpointById, type GptImageEndpoint } from '../common/config'
+import { taskManager, type Task } from '../common/task-manager'
 import { TaskTemplate, templateManager } from '../common/template-manager'
 import { TRIAL_TEMPLATE_TITLE } from '../common/template-manager/enum'
 import { isAPIMartBaseURL } from '../module/apimart'
 import { handleImageGeneration } from '../module/gpt-image'
 import { handleAPIMartImageGeneration } from '../module/gpt-image/apimart-image'
 import { handleChatImageGeneration } from '../module/gpt-image/chat-image'
-import { GPT_IMAGE_OUTPUT_MAX_N } from '../module/gpt-image/enum'
+import { GPT_IMAGE_OUTPUT_MAX_N, type GptImageQuality, type GptImageSize } from '../module/gpt-image/enum'
 import { handleGeminiImageGeneration } from '../module/gpt-image/gemini-image'
 import { fetchLaoZhangBalance } from '../module/gpt-image/laozhang-api'
 import { handleLaoZhangImageGeneration } from '../module/gpt-image/laozhang-image'
@@ -85,6 +86,43 @@ function getResponseError(json: any) {
   if (typeof json?.msg === 'string') return json.msg
   if (typeof json?.message === 'string') return json.message
   return '获取余额失败'
+}
+
+function generateImage(
+  endpoint: GptImageEndpoint,
+  input: {
+    template: TaskTemplate
+    size: GptImageSize
+    quality: GptImageQuality
+    originalPrompt?: string
+    folderId?: string
+    writeMetadata?: boolean
+    existingTask?: Task
+  },
+) {
+  const optionsError = validateGptImageOptions(
+    input.template.gptImageOptions, endpoint, input.template.images.length, input.template.n,
+  )
+  if (optionsError)
+    return { status: 400, data: { success: false as const, error: optionsError } }
+
+  const options = { ...endpoint, ...input, endpointName: endpoint.name }
+  if (endpoint.engine === 'gemini-images') return handleGeminiImageGeneration(options)
+  if (usesLaoZhangImages(endpoint)) return handleLaoZhangImageGeneration(options)
+  switch (endpoint.engine) {
+    case 'chat-completions': return handleChatImageGeneration(options)
+    case 'openrouter-images': return handleOpenRouterImageGeneration(options)
+    case 'venice-images': return handleVeniceImageGeneration(options)
+    case 'novelai-images': return handleNovelAIImageGeneration(options)
+    case 'spicyapi-images': return handleSpicyImageGeneration(options)
+    case 'apimart-images': return handleAPIMartImageGeneration(options)
+    default:
+      return handleImageGeneration({
+        ...options,
+        queryBilling: endpoint.type === 'yunwu',
+        billingGroupRatio: endpoint.groupRatio,
+      })
+  }
 }
 
 const gptImageApi = new Hono()
@@ -487,139 +525,8 @@ const gptImageApi = new Hono()
           404,
         )
       }
-      const optionsError = validateGptImageOptions(
-        template.gptImageOptions, endpoint, template.images.length, template.n,
-      )
-      if (optionsError)
-        return c.json({ success: false as const, error: optionsError }, 400)
-      if (endpoint.engine === 'gemini-images') {
-        const result = await handleGeminiImageGeneration({
-          ...endpoint,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (usesLaoZhangImages(endpoint)) {
-        const result = await handleLaoZhangImageGeneration({
-          ...endpoint,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'chat-completions') {
-        const result = await handleChatImageGeneration({
-          apiKey: endpoint.apiKey,
-          baseURL: endpoint.baseURL,
-          model: endpoint.model,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'openrouter-images') {
-        const result = await handleOpenRouterImageGeneration({
-          apiKey: endpoint.apiKey,
-          baseURL: endpoint.baseURL,
-          model: endpoint.model,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'venice-images') {
-        const result = await handleVeniceImageGeneration({
-          apiKey: endpoint.apiKey,
-          baseURL: endpoint.baseURL,
-          model: endpoint.model,
-          editModel: endpoint.editModel,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'novelai-images') {
-        const result = await handleNovelAIImageGeneration({
-          apiKey: endpoint.apiKey,
-          baseURL: endpoint.baseURL,
-          model: endpoint.model,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'spicyapi-images') {
-        const result = await handleSpicyImageGeneration({
-          ...endpoint,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'apimart-images') {
-        const result = await handleAPIMartImageGeneration({
-          ...endpoint,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      const result = await handleImageGeneration({
-        moderation: endpoint.moderation,
-        queryBilling: endpoint.type === 'yunwu',
-        billingGroupRatio: endpoint.groupRatio,
-        apiKey: endpoint.apiKey,
-        baseURL: endpoint.baseURL,
-        model: endpoint.model,
-        editModel: endpoint.editModel,
-        template,
-        size,
-        quality,
-        endpointName: endpoint.name,
-        originalPrompt,
-        folderId,
-        writeMetadata,
+      const result = await generateImage(endpoint, {
+        template, size, quality, originalPrompt, folderId, writeMetadata,
       })
       return c.json(result.data, result.status as any)
     },
@@ -696,141 +603,51 @@ const gptImageApi = new Hono()
         title: title?.trim() || TRIAL_TEMPLATE_TITLE,
         n,
       }
-      const optionsError = validateGptImageOptions(
-        gptImageOptions, endpoint, template.images.length, n,
-      )
-      if (optionsError)
-        return c.json({ success: false as const, error: optionsError }, 400)
-      if (endpoint.engine === 'gemini-images') {
-        const result = await handleGeminiImageGeneration({
-          ...endpoint,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (usesLaoZhangImages(endpoint)) {
-        const result = await handleLaoZhangImageGeneration({
-          ...endpoint,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (isChat) {
-        const result = await handleChatImageGeneration({
-          apiKey: endpoint.apiKey,
-          baseURL: endpoint.baseURL,
-          model: endpoint.model,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'openrouter-images') {
-        const result = await handleOpenRouterImageGeneration({
-          apiKey: endpoint.apiKey,
-          baseURL: endpoint.baseURL,
-          model: endpoint.model,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'venice-images') {
-        const result = await handleVeniceImageGeneration({
-          apiKey: endpoint.apiKey,
-          baseURL: endpoint.baseURL,
-          model: endpoint.model,
-          editModel: endpoint.editModel,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'novelai-images') {
-        const result = await handleNovelAIImageGeneration({
-          apiKey: endpoint.apiKey,
-          baseURL: endpoint.baseURL,
-          model: endpoint.model,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'spicyapi-images') {
-        const result = await handleSpicyImageGeneration({
-          ...endpoint,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      if (endpoint.engine === 'apimart-images') {
-        const result = await handleAPIMartImageGeneration({
-          ...endpoint,
-          template,
-          size,
-          quality,
-          endpointName: endpoint.name,
-          originalPrompt,
-          folderId,
-          writeMetadata,
-        })
-        return c.json(result.data, result.status as any)
-      }
-      const result = await handleImageGeneration({
-        moderation: endpoint.moderation,
-        queryBilling: endpoint.type === 'yunwu',
-        billingGroupRatio: endpoint.groupRatio,
-        apiKey: endpoint.apiKey,
-        baseURL: endpoint.baseURL,
-        model: endpoint.model,
-        editModel: endpoint.editModel,
-        template,
-        size,
-        quality,
-        endpointName: endpoint.name,
-        originalPrompt,
-        folderId,
-        writeMetadata,
+      const result = await generateImage(endpoint, {
+        template, size, quality, originalPrompt, folderId, writeMetadata,
       })
       return c.json(result.data, result.status as any)
+    },
+  )
+  .post(
+    '/retry/:id',
+    zValidator('param', z.object({ id: z.string().min(1) })),
+    zValidator('json', z.object({
+      language: z.enum(['zh-CN', 'en-US']).optional(),
+      writeMetadata: z.boolean().optional(),
+    })),
+    async (c) => {
+      const { id } = c.req.valid('param')
+      const { language, writeMetadata } = c.req.valid('json')
+      try {
+        const result = await taskManager.retryImageTask(id, 'image', async (task) => {
+          const { rawTemplate: template } = task
+          const matchingEndpoints = template.endpointId
+            ? []
+            : getConfig().endpoints?.filter((endpoint) => endpoint.name === task.endpointName) ?? []
+          const endpointId = template.endpointId ||
+            (matchingEndpoints.length === 1 ? matchingEndpoints[0].id : '')
+          const endpoint = getEndpointById(endpointId)
+          if (!endpoint) throw new Error('原图片端点不存在，无法重试')
+          if (endpoint.disabled) throw new Error('[配置] 图片端点已停用，请先启用或选择其他端点')
+          // SVG selects a dedicated upstream model from the configured Nano Banana model.
+          if (task.source && template.gptImageOptions?.outputFormat !== 'svg') {
+            endpoint.model = task.source
+            endpoint.editModel = task.source
+          }
+          return generateImage(endpoint, {
+            template: { ...template, generationLanguage: template.generationLanguage ?? language },
+            size: task.size ?? '2k',
+            quality: task.quality ?? 'medium',
+            originalPrompt: task.originalPrompt,
+            writeMetadata: task.writeMetadata ?? writeMetadata,
+            existingTask: task,
+          })
+        })
+        return c.json(result.data, result.status as any)
+      } catch (error) {
+        return c.json({ success: false as const, error: error instanceof Error ? error.message : String(error) }, 400)
+      }
     },
   )
   .post(

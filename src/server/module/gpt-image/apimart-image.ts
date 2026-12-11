@@ -3,7 +3,7 @@ import fs from 'fs-extra'
 import path from 'path'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
-import { taskManager } from '../../common/task-manager'
+import { taskManager, type Task } from '../../common/task-manager'
 import type { TaskTemplate } from '../../common/template-manager'
 import { logger } from '../utils/logger'
 import { buildAPIMartImageBody, generateAPIMartImage } from './apimart-api'
@@ -24,6 +24,7 @@ async function runHandleAPIMartImageGeneration(options: {
   originalPrompt?: string
   folderId?: string
   writeMetadata?: boolean
+  existingTask?: Task
 }) {
   const {
     template,
@@ -36,7 +37,7 @@ async function runHandleAPIMartImageGeneration(options: {
   const model = template.images.length
     ? options.editModel || options.model
     : options.model
-  const task = await taskManager.createTaskFromTemplate({
+  const task = options.existingTask ?? await taskManager.createTaskFromTemplate({
     template,
     source: model,
     size,
@@ -44,6 +45,7 @@ async function runHandleAPIMartImageGeneration(options: {
     endpointName,
     originalPrompt,
     folderId: options.folderId,
+    writeMetadata,
   })
   if (!task)
     return {
