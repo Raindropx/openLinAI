@@ -6,9 +6,10 @@ import {
   PictureOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
+import { useSize } from 'ahooks'
 import { Button, Image, Spin, Tooltip, message } from 'antd'
 import dayjs from 'dayjs'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Task } from '../../../../server/common/task-manager'
 import { useRecentImages } from '../../../hooks/useRecentImages'
 import { useThumbnailCacheVersion } from '../../../hooks/useThumbnailCacheVersion'
@@ -28,6 +29,51 @@ interface WorkspaceCanvasProps {
 function getOutputUrls(task: Task) {
   if (task.outputUrls?.length) return task.outputUrls
   return task.outputUrl ? [task.outputUrl] : []
+}
+
+function WorkspaceImageGrid({ urls }: { urls: string[] }) {
+  const gridRef = useRef<HTMLDivElement>(null)
+  const { width = 0, height = 0 } = useSize(gridRef) ?? {}
+  const gap = Math.min(12, Math.min(width, height) / urls.length / 2)
+  let columns = 1
+  let bestSize = 0
+
+  // Keep previews large enough to compare by maximizing the usable cell size.
+  for (let candidate = 1; candidate <= urls.length; candidate++) {
+    const rows = Math.ceil(urls.length / candidate)
+    const cellWidth = (width - (candidate - 1) * gap) / candidate
+    const cellHeight = (height - (rows - 1) * gap) / rows
+    const size = Math.min(cellWidth, cellHeight)
+    if (size > bestSize) {
+      columns = candidate
+      bestSize = size
+    }
+  }
+
+  return (
+    <Image.PreviewGroup>
+      <div
+        ref={gridRef}
+        className="absolute inset-x-4 top-12 bottom-4 grid auto-rows-fr"
+        style={{
+          gap,
+          gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+        }}
+      >
+        {urls.map((url, index) => (
+          <Image
+            key={`${url}-${index}`}
+            src={url}
+            alt={t('生成结果 {0}', [index + 1])}
+            classNames={{
+              root: 'min-h-0 min-w-0 overflow-hidden rounded-lg border border-[#343a44] bg-black/35 shadow-2xl',
+            }}
+            styles={{ image: { height: '100%', objectFit: 'contain' } }}
+          />
+        ))}
+      </div>
+    </Image.PreviewGroup>
+  )
 }
 
 export function WorkspaceCanvas({
@@ -77,7 +123,7 @@ export function WorkspaceCanvas({
           }
 
   return (
-    <section className="workbench-panel flex h-full min-h-[460px] flex-col lg:min-h-0">
+    <section className="workbench-panel flex h-full min-h-[max(460px,calc(100dvh-9.5rem))] flex-col lg:min-h-0">
       <div className="workbench-panel-header gap-3">
         <div className="flex min-w-0 items-center gap-2">
           <PictureOutlined className="app-accent-text" />
@@ -137,33 +183,7 @@ export function WorkspaceCanvas({
             </div>
           </div>
         ) : (
-          <Image.PreviewGroup key={selectedTask.id}>
-            <div
-              className={`relative grid max-h-full max-w-full gap-3 ${
-                selectedUrls.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
-              }`}
-            >
-              {selectedUrls.map((url, index) => (
-                <div
-                  key={`${url}-${index}`}
-                  className="flex min-h-0 items-center justify-center overflow-hidden rounded-lg border border-[#343a44] bg-black/35 shadow-2xl"
-                >
-                  <Image
-                    src={url}
-                    alt={t('生成结果 {0}', [index + 1])}
-                    className="max-h-[calc(100dvh-240px)]! max-w-full! object-contain"
-                    styles={{
-                      root: {
-                        display: 'flex',
-                        maxHeight: '100%',
-                        maxWidth: '100%',
-                      },
-                    }}
-                  />
-                </div>
-              ))}
-            </div>
-          </Image.PreviewGroup>
+          <WorkspaceImageGrid key={selectedTask.id} urls={selectedUrls} />
         )}
 
         {selectedTask && (
