@@ -1,8 +1,10 @@
 import type { GptImageEndpoint } from '../../../../server/common/config'
-import { GEMINI_BASE_URL, GEMINI_IMAGE_MODEL } from '../../../../shared/gemini'
+import { GEMINI_BASE_URL, GEMINI_IMAGE_MODEL, GEMINI_NANO_BANANA_3 } from '../../../../shared/gemini'
 import { LAOZHANG_NANO_BANANA_3 } from '../../../../shared/laozhang'
 import {
   SPICY_API_BASE_URL,
+  SPICY_NANO_BANANA_3_EDIT,
+  SPICY_NANO_BANANA_3_GENERATE,
   SPICY_QWEN_LORA_MODEL,
   SPICY_SEEDREAM_MODEL,
 } from '../../../../shared/spicyapi'
@@ -26,6 +28,23 @@ export interface GptImageEndpointPreset {
 
 export const GPT_IMAGE_ENDPOINT_PRESETS: GptImageEndpointPreset[] = [
   {
+    id: 'google-gemini-nano-banana-3',
+    label: 'Google Gemini Nano Banana 3',
+    name: 'Google Gemini Nano Banana 3',
+    baseURL: GEMINI_BASE_URL,
+    model: GEMINI_NANO_BANANA_3,
+    type: 'custom',
+    engine: 'gemini-images',
+    balanceEnabled: false,
+    website: 'https://ai.google.dev/gemini-api/docs/image-generation',
+    get notes() {
+      return [
+        t('使用 Google Gemini API Key，支持文生图与参考图编辑'),
+        t('支持透明背景、GIF 动图、位图拆层和分层 SVG。'),
+      ]
+    },
+  },
+  {
     id: 'google-gemini-native-image',
     label: 'Google Gemini Nano Banana 2.1',
     name: 'Google Gemini Nano Banana 2.1',
@@ -40,6 +59,23 @@ export const GPT_IMAGE_ENDPOINT_PRESETS: GptImageEndpointPreset[] = [
         t('使用 Google Gemini API Key，支持文生图与参考图编辑'),
         t('Nano Banana 2.1 / 2 / Pro 支持 1K、2K、4K；Lite / Standard 仅支持 1K。质量由模型决定，多图按单张请求生成。'),
       ]
+    },
+  },
+  {
+    id: 'spicyapi-nano-banana-3',
+    label: 'SpicyAPI Nano Banana 3',
+    name: 'SpicyAPI Nano Banana 3',
+    baseURL: SPICY_API_BASE_URL,
+    model: SPICY_NANO_BANANA_3_GENERATE,
+    editModel: SPICY_NANO_BANANA_3_EDIT,
+    type: 'custom',
+    engine: 'spicyapi-images',
+    balanceEnabled: true,
+    balanceApiPath: '/chat/credit',
+    balanceResultJsonKey: 'data.available',
+    website: 'https://spicyapi.ai/models/nano-banana-3',
+    get notes() {
+      return [t('支持透明背景、GIF 动图和分层 SVG。透明背景走官方计价线路。')]
     },
   },
   {
@@ -182,7 +218,7 @@ export const GPT_IMAGE_ENDPOINT_PRESETS: GptImageEndpointPreset[] = [
     get notes() {
       return [
         t('支持文生图、参考图编辑与 1K、2K、4K 分辨率'),
-        t('在生成表单中可开启透明背景或生成 GIF 动图'),
+        t('支持透明背景、GIF 动图、位图拆层和分层 SVG。'),
       ]
     },
   },

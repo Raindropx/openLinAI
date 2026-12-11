@@ -1,16 +1,18 @@
 import { z } from 'zod'
+import { GEMINI_NANO_BANANA_3 } from './gemini'
 import {
   LAOZHANG_NANO_BANANA_3,
   normalizeLaoZhangModel,
   usesLaoZhangImages,
 } from './laozhang'
+import { isSpicyNanoBanana3 } from './spicyapi'
 
 // Both the guide and API reference specify 2–16 frames (checked 2026-11-07).
 export const GPT_IMAGE_GIF_MAX_FRAMES = 16
 export const GPT_IMAGE_GIF_DEFAULT_FRAMES = 9
 export const GPT_IMAGE_GIF_DEFAULT_FRAME_MS = 200
 export const gptImageOptionsSchema = z.object({
-  outputFormat: z.enum(['png', 'jpeg', 'webp', 'gif', 'svg']).optional(),
+  outputFormat: z.enum(['png', 'jpeg', 'webp', 'gif', 'svg', 'layers']).optional(),
   complexity: z.enum(['low', 'medium', 'high']).optional(),
   svgModel: z.string().trim().max(200).optional(),
   frameCount: z.number().int().min(2).max(GPT_IMAGE_GIF_MAX_FRAMES).optional(),
@@ -44,15 +46,17 @@ function compatibleModelProvider(baseURL: string, model: string) {
   }
 }
 
-export function usesLaoZhangNanoBanana3(
+export function nanoBanana3Provider(
   endpoint: GptImageOptionsEndpoint,
   editing = false,
 ) {
   const model = editing ? endpoint.editModel || endpoint.model : endpoint.model
-  return (
-    usesLaoZhangImages(endpoint) &&
-    normalizeLaoZhangModel(model) === LAOZHANG_NANO_BANANA_3
-  )
+  if (usesLaoZhangImages(endpoint) && normalizeLaoZhangModel(model) === LAOZHANG_NANO_BANANA_3)
+    return 'laozhang'
+  if (endpoint.engine === 'gemini-images' && model.trim().replace(/^models\//, '') === GEMINI_NANO_BANANA_3)
+    return 'gemini'
+  if (endpoint.engine === 'spicyapi-images' && isSpicyNanoBanana3(model))
+    return 'spicyapi'
 }
 
 /** Output controls available for the active generation or edit model. */
@@ -60,13 +64,10 @@ export function supportsGptImageOptions(
   endpoint: GptImageOptionsEndpoint,
   editing = false,
 ) {
+  if (nanoBanana3Provider(endpoint, editing)) return true
   const model = editing ? endpoint.editModel || endpoint.model : endpoint.model
   if (usesLaoZhangImages(endpoint)) {
-    const normalized = normalizeLaoZhangModel(model)
-    return (
-      normalized === LAOZHANG_NANO_BANANA_3 ||
-      (normalized.startsWith('gpt-image-') && isGptImage26(normalized))
-    )
+    return isGptImage26(normalizeLaoZhangModel(model))
   }
   if (endpoint.engine && endpoint.engine !== 'openai-images') return false
   return (
@@ -79,6 +80,7 @@ export function gptImageSvgRestriction(
   endpoint: GptImageOptionsEndpoint,
   editing: boolean,
 ) {
+  if (nanoBanana3Provider(endpoint, editing)) return
   if (editing && usesLaoZhangImages(endpoint))
     return '老张端点仅支持文生图输出 SVG'
   const model = editing ? endpoint.editModel || endpoint.model : endpoint.model
@@ -95,21 +97,35 @@ export function validateGptImageOptions(
   if (!options || !Object.values(options).some((value) => value !== undefined))
     return
   if (!gptImageOptionsSchema.safeParse(options).success)
-    return 'GPT Image 输出参数无效'
+    return '图片输出参数无效'
   if (!supportsGptImageOptions(endpoint, imageCount > 0))
-    return '当前端点或模型不支持 GPT Image 2.6 输出参数'
-  if (usesLaoZhangNanoBanana3(endpoint, imageCount > 0)) {
-    if (imageCount > 14) return '该 Nano Banana 模型最多使用 14 张参考图'
+    return '当前端点或模型不支持所选图片输出参数'
+  const provider = nanoBanana3Provider(endpoint, imageCount > 0)
+  const format = options.outputFormat
+  if (provider) {
+    const spicyEdit = provider === 'spicyapi' && format !== 'svg'
+    if (imageCount > (spicyEdit ? 10 : 14))
+      return spicyEdit
+        ? 'SpicyAPI Nano Banana 3 最多使用 10 张参考图'
+        : '该 Nano Banana 模型最多使用 14 张参考图'
     if (
-      (options.outputFormat && options.outputFormat !== 'gif') ||
+      (format && !['gif', 'svg', 'layers'].includes(format)) ||
       options.complexity ||
       options.svgModel
     )
-      return 'Nano Banana 3 支持默认图片格式、透明背景和 GIF 动图'
+      return '当前 Nano Banana 3 输出参数无效'
+    if ((format === 'svg' || format === 'layers') && options.transparentBackground)
+      return '分层模式会自动处理各图层的透明度'
+    if (format === 'layers') {
+      if (provider === 'spicyapi') return 'SpicyAPI Nano Banana 3 支持分层 SVG'
+      if (imageCount !== 1) return '位图拆层需要且仅需要一张参考图'
+      if (n !== 1) return '位图拆层每次只提交一组'
+    }
   } else {
     if (imageCount > 16) return 'GPT Image 最多支持 16 张参考图'
     if (options.transparentBackground !== undefined)
-      return '仅老张 Nano Banana 3 支持按任务设置透明背景'
+      return '按任务设置透明背景需要 Nano Banana 3'
+    if (format === 'layers') return '位图拆层需要支持该功能的 Nano Banana 3 端点'
   }
   if (options.outputFormat === 'svg') {
     const restriction = gptImageSvgRestriction(endpoint, imageCount > 0)
@@ -127,7 +143,9 @@ export function validateGptImageOptions(
 
 export function gptImageRequestParams(options?: GptImageOptions) {
   return {
-    ...(options?.outputFormat ? { output_format: options.outputFormat } : {}),
+    ...(options?.outputFormat && options.outputFormat !== 'layers'
+      ? { output_format: options.outputFormat }
+      : {}),
     ...(options?.complexity ? { complexity: options.complexity } : {}),
     ...(options?.outputFormat === 'svg' && options.svgModel?.trim()
       ? { svg: { model: options.svgModel.trim() } }

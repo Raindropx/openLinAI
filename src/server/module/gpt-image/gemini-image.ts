@@ -38,6 +38,9 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
   let request: Awaited<ReturnType<typeof buildGeminiImageRequest>>
   let model: string
   const count = template.n ?? 1
+  const prompt = template.gptImageOptions?.outputFormat === 'layers'
+    ? template.prompt
+    : buildPromptWithAspectRatio(template)
   try {
     if (!Number.isInteger(count) || count < 1 || count > GPT_IMAGE_OUTPUT_MAX_N)
       throw new GeminiApiError(`图片数量必须是 1–${GPT_IMAGE_OUTPUT_MAX_N} 的整数`, 400)
@@ -57,7 +60,8 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
       model,
       size,
       imagePaths,
-      prompt: buildPromptWithAspectRatio(template),
+      gptImageOptions: template.gptImageOptions,
+      prompt,
       aspectRatio: template.aspectRatio || '1:1',
     })
     if (!options.apiKey.trim()) throw new GeminiApiError('Gemini API Key 未配置', 400)
@@ -92,7 +96,7 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
   await taskManager.updateTask(task.id, { status: 'running', providerQuality: 'auto' })
   const metadata = writeMetadata ? {
     title: template.title,
-    prompt: buildPromptWithAspectRatio(template),
+    prompt,
     originalPrompt,
     model,
     engine: 'gemini-images',
@@ -109,7 +113,7 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
         const result = await generateGeminiImage(request, options.apiKey)
         usages.push(result.usage)
         if (result.responseId) requestIds.push(result.responseId)
-        const saved = await persistImageBuffers(result.buffers, metadata)
+        const saved = await persistImageBuffers(result.buffers, metadata, template.gptImageOptions?.outputFormat)
         if (!saved.length) throw new Error('Gemini 返回的图片无法保存')
         filenames.push(...saved)
         await taskManager.updateTask(task.id, {

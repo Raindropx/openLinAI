@@ -1,15 +1,17 @@
 import { withImageGeneration } from '../../common/image-lifecycle'
 import fs from 'fs-extra'
 import path from 'path'
-import type { SpicyLora } from '../../../shared/spicyapi'
+import { validateGptImageOptions } from '../../../shared/gpt-image-options'
+import { isSpicyNanoBanana3, SPICY_NANO_BANANA_3_EDIT, SPICY_NANO_BANANA_3_SVG, type SpicyLora } from '../../../shared/spicyapi'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
 import { taskManager } from '../../common/task-manager'
 import type { TaskTemplate } from '../../common/template-manager'
 import { logger } from '../utils/logger'
 import type { GptImageQuality, GptImageSize } from './enum'
-import { getImageMimeType, persistImages } from './image-files'
+import { downloadGeneratedImage, getImageMimeType, isSvgImage, persistImageBuffers, persistImages } from './image-files'
 import { buildPromptWithAspectRatio } from './index'
+import { nanoBananaPrompt, processNanoBananaOutput } from './nano-banana-output'
 import {
   buildSpicyImageBody,
   generateSpicyImage,
@@ -41,9 +43,20 @@ async function runHandleSpicyImageGeneration(options: {
     originalPrompt,
     writeMetadata = true,
   } = options
-  const model = template.images.length
-    ? options.editModel || options.model
+  const { gptImageOptions: output } = template
+  const configuredModel = template.images.length
+    ? options.editModel || (isSpicyNanoBanana3(options.model) ? SPICY_NANO_BANANA_3_EDIT : options.model)
     : options.model
+  const outputError = validateGptImageOptions(
+    output,
+    { baseURL: options.baseURL, model: configuredModel, engine: 'spicyapi-images' },
+    template.images.length,
+    template.n,
+  )
+  if (outputError)
+    return { status: 400, data: { success: false as const, error: `[SpicyAPI] ${outputError}` } }
+  const svg = output?.outputFormat === 'svg'
+  const model = svg ? SPICY_NANO_BANANA_3_SVG : configuredModel
   const task = await taskManager.createTaskFromTemplate({
     template,
     source: model,
@@ -70,12 +83,13 @@ async function runHandleSpicyImageGeneration(options: {
     const body = buildSpicyImageBody({
       model,
       record,
-      prompt,
+      prompt: nanoBananaPrompt(prompt, output),
       aspectRatio: template.aspectRatio || '1:1',
       resolution: options.spicyResolution || size,
       images: template.images,
       loras: options.spicyLoras,
       seed: options.spicySeed,
+      transparentBackground: output?.transparentBackground,
     })
     const images = await Promise.all(
       template.images.map(async (url) => {
@@ -115,7 +129,7 @@ async function runHandleSpicyImageGeneration(options: {
           engine: 'spicyapi-images',
           title: template.title,
           endpointName,
-          requestedSize: options.spicyResolution || size,
+          requestedSize: svg ? 'auto' : options.spicyResolution || size,
           aspectRatio: template.aspectRatio || '1:1',
           quality: 'auto',
           referenceImageCount: images.length,
@@ -152,7 +166,20 @@ async function runHandleSpicyImageGeneration(options: {
           },
         })
         costs.push(result.cost)
-        const persisted = await persistImages(result.urls, metadata)
+        let persisted: string[]
+        if (svg || output?.outputFormat === 'gif' || output?.transparentBackground) {
+          const buffers: Buffer[] = []
+          for (const url of result.urls) {
+            const downloaded = await downloadGeneratedImage(url)
+            if (!downloaded) throw new Error('SpicyAPI 输出图片下载失败')
+            if (!svg || isSvgImage(downloaded.buffer)) buffers.push(downloaded.buffer)
+          }
+          if (svg && !buffers.length) throw new Error('SpicyAPI Nano Banana 3 未返回分层 SVG')
+          const processed = await processNanoBananaOutput(buffers, output)
+          persisted = await persistImageBuffers(processed, metadata, output?.outputFormat)
+        } else {
+          persisted = await persistImages(result.urls, metadata)
+        }
         if (!persisted.length)
           throw new Error(`SpicyAPI 任务 ${result.taskId} 图片下载或保存失败`)
         filenames.push(...persisted)

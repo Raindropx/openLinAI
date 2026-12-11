@@ -1,6 +1,8 @@
 /** Public capability helpers shared by settings, model catalog and generation. */
+import { GEMINI_NANO_BANANA_3 } from './gemini'
+
 export const LAOZHANG_BASE_URL = 'https://api.laozhang.ai/v1'
-export const LAOZHANG_NANO_BANANA_3 = 'gemini-nano-banana-3'
+export const LAOZHANG_NANO_BANANA_3 = GEMINI_NANO_BANANA_3
 export const NANO_BANANA_3_EXTRA_RATIOS = [
   '4:5',
   '5:4',

@@ -478,7 +478,7 @@ export async function serveImage(
       contentType === 'image/svg+xml'
         ? {
             'Content-Security-Policy':
-              "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+              "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'",
             'X-Content-Type-Options': 'nosniff',
           }
         : undefined,

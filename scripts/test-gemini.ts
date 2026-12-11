@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { PNG } from 'pngjs'
+import sharp from 'sharp'
 
 async function main() {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'linai-gemini-'))
@@ -15,6 +17,9 @@ async function main() {
     'base64',
   )
   const calls: Array<{ url: URL; body?: any; headers: Headers }> = []
+  const sheet = new PNG({ width: 4, height: 4 })
+  sheet.data.set([255, 0, 0, 255])
+  const sheetBytes = PNG.sync.write(sheet)
   let partialCalls = 0
   globalThis.fetch = (async (input: any, init: any = {}) => {
     const request = input instanceof Request ? input : new Request(input, init)
@@ -52,6 +57,17 @@ async function main() {
     if (prompt === 'text-only') return json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'No image' }] } }] })
     if (prompt === 'bad-json') return new Response('bad-json', { status: 200 })
     if (prompt === 'disconnect') throw new Error('Mock connection lost after submission')
+    if (url.pathname.includes('gemini-nano-banana-3:')) {
+      const inline = (buffer: Buffer, mimeType: string) => ({
+        inlineData: { mimeType, data: buffer.toString('base64') },
+      })
+      const png = inline(sheetBytes, 'image/png')
+      const svg = inline(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><g><text>Editable</text></g></svg>'), 'image/svg+xml')
+      const parts = body.generationConfig.imageConfig.task === 'SVG_LAYERING'
+        ? [png, svg]
+        : prompt.startsWith('Decompose the single input image') ? [png, png, png] : [png]
+      return json({ candidates: [{ finishReason: 'STOP', content: { parts } }] })
+    }
     return json({
       candidates: [{ finishReason: 'STOP', content: { parts: [
         { thought: true, inlineData: { mimeType: 'image/png', data: 'invalid-thought-preview' } },
@@ -271,7 +287,37 @@ async function main() {
     await assert.rejects(buildGeminiImageRequest({
       ...endpoint, prompt: 'mock', size: '2k', aspectRatio: '1:1', imagePaths: [], model: 'gemini-3.1-flash-lite-image',
     }), /仅支持 1K/)
-    console.log('Gemini offline integration checks passed: safety persistence/reset/validation, readable settings and billing link, paginated catalog, both generation routes, native references/resolutions, metadata, usage, disabled endpoints, partial batches, safety errors and no retries.')
+    const banana = { ...endpoint, id: 'banana3', model: 'models/gemini-nano-banana-3' }
+    assert.equal((await post('/api/config', { endpoints: [banana] })).status, 200)
+    const bananaTrial = (extra: Record<string, unknown>) => trial({
+      endpointId: banana.id, ...extra,
+    })
+    const transparent = await bananaTrial({ gptImageOptions: { transparentBackground: true } })
+    assert.equal(transparent.status, 200)
+    assert.deepEqual(calls.at(-1)!.body.generationConfig.imageConfig, {
+      background: 'TRANSPARENT',
+      aspectRatio: '16:9', imageSize: '2K',
+    })
+    const animated = await bananaTrial({ gptImageOptions: {
+      outputFormat: 'gif', frameCount: 4, frameDurationMs: 140, transparentBackground: true,
+    } })
+    assert.equal(animated.status, 200)
+    const gif = await sharp(path.join(GENERATED_IMAGES_DIR, path.basename(animated.data.outputUrls[0])), { animated: true }).metadata()
+    assert.deepEqual(gif.delay, [140, 140, 140, 140])
+    assert.equal(gif.loop, 0)
+    const grouped = await bananaTrial({
+      images: ['/api/static/input/reference.png'],
+      gptImageOptions: { outputFormat: 'layers' },
+    })
+    assert.equal(grouped.status, 200)
+    assert.equal(grouped.data.outputUrls.length, 3)
+    assert.equal(calls.at(-1)!.body.generationConfig.imageConfig.aspectRatio, undefined)
+    const layeredSvg = await bananaTrial({ gptImageOptions: { outputFormat: 'svg' } })
+    assert.equal(layeredSvg.status, 200)
+    assert.equal(layeredSvg.data.outputUrls.length, 1)
+    assert.match(layeredSvg.data.outputUrls[0], /\.svg$/)
+    assert.equal(calls.at(-1)!.body.generationConfig.imageConfig.task, 'SVG_LAYERING')
+    console.log('Gemini offline integration checks passed: Nano Banana 3 transparency, GIF and layers, safety, catalog, both generation routes, metadata, usage, partial batches and no retries.')
   } finally {
     globalThis.fetch = originalFetch
     assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()))

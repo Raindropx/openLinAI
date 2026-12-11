@@ -44,6 +44,7 @@ export async function encodeNanoBananaGif(
   // gifenc reads the entire backing ArrayBuffer, so each frame uses a standalone buffer.
   const frame = new Uint8Array(frameStride * frameHeight)
   const encoder = GIFEncoder()
+  let hasTransparentPixel = false
   for (let index = 0; index < frameCount; index++) {
     const left = Math.floor(((index % gridSize) * width) / gridSize) * 4
     const top = Math.floor((Math.floor(index / gridSize) * height) / gridSize)
@@ -55,8 +56,11 @@ export async function encodeNanoBananaGif(
     const palette = quantize(frame, 255)
     const pixels = applyPalette(frame, palette)
     // Reserve index 0 in every palette so transparent pixels clear between frames.
-    for (let pixel = 0; pixel < pixels.length; pixel++)
-      pixels[pixel] = frame[pixel * 4 + 3] < 128 ? 0 : pixels[pixel] + 1
+    for (let pixel = 0; pixel < pixels.length; pixel++) {
+      const transparent = frame[pixel * 4 + 3] < 128
+      hasTransparentPixel ||= transparent
+      pixels[pixel] = transparent ? 0 : pixels[pixel] + 1
+    }
     encoder.writeFrame(pixels, frameWidth, frameHeight, {
       palette: [[0, 0, 0], ...palette],
       delay,
@@ -67,6 +71,8 @@ export async function encodeNanoBananaGif(
     })
     await setImmediate()
   }
+  if (options.transparentBackground && !hasTransparentPixel)
+    throw new Error('Nano Banana 3 返回的帧图没有可用于 GIF 的透明像素')
   encoder.finish()
   return Buffer.from(encoder.bytesView())
 }

@@ -9,7 +9,7 @@ import { hc } from 'hono/client'
 import { useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/shallow'
 import {
-  usesLaoZhangNanoBanana3,
+  nanoBanana3Provider,
   validateGptImageOptions,
 } from '../../../../../shared/gpt-image-options'
 import type { AppType } from '../../../../../server'
@@ -459,9 +459,10 @@ export function TemplateForm({
   const outputEndpointId = Form.useWatch('endpointId', form)
   const outputEndpoint = endpoints.find((item) => item.id === outputEndpointId)
   const isGif = outputFormat === 'gif'
-  const isSheetGif =
-    isGif && outputEndpoint &&
-    usesLaoZhangNanoBanana3(outputEndpoint, imageUrls.length > 0)
+  const bananaProvider = outputEndpoint && nanoBanana3Provider(outputEndpoint, imageUrls.length > 0)
+  const isSheetGif = isGif && bananaProvider
+  const bananaSvg = outputFormat === 'svg' && bananaProvider
+  const spicySvg = bananaSvg && bananaProvider === 'spicyapi'
 
   return (
     <>
@@ -562,7 +563,8 @@ export function TemplateForm({
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-2 [&>:last-child:nth-child(odd)]:col-span-2">
-              {((isGif && !isSheetGif) || gptImageSettings.enable1K) && (
+              {((isGif && !isSheetGif) || gptImageSettings.enable1K || spicySvg ||
+                (bananaSvg && !gptImageSettings.enable2K)) && (
                 <Button
                   onClick={() => handleTrial('1k')}
                   disabled={uploadingCount > 0}
@@ -573,10 +575,12 @@ export function TemplateForm({
                     ? t('生成 GIF（{0} 帧图）', ['1K'])
                     : isGif
                       ? t('生成 GIF 动图')
-                      : t('生成1K图')}
+                      : spicySvg
+                        ? t('生成分层 SVG')
+                        : t('生成1K图')}
                 </Button>
               )}
-              {(!isGif || isSheetGif) && gptImageSettings.enable2K && (
+              {!spicySvg && (!isGif || isSheetGif) && gptImageSettings.enable2K && (
                 <Button
                   onClick={() => handleTrial('2k')}
                   disabled={uploadingCount > 0}
@@ -588,7 +592,7 @@ export function TemplateForm({
                     : t('生成2K图')}
                 </Button>
               )}
-              {(!isGif || isSheetGif) && gptImageSettings.enable4K && (
+              {!bananaSvg && (!isGif || isSheetGif) && gptImageSettings.enable4K && (
                 <Button
                   onClick={() => handleTrial('4k')}
                   disabled={uploadingCount > 0}

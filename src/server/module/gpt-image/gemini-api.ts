@@ -2,15 +2,18 @@ import fs from 'fs-extra'
 import {
   geminiApiBaseURL,
   geminiImageCapabilities,
+  GEMINI_NANO_BANANA_3,
   GEMINI_SAFETY_CATEGORIES,
   GEMINI_SAFETY_LABELS,
   GEMINI_SAFETY_THRESHOLDS,
   normalizeGeminiModel,
   type GeminiSafetySettings,
 } from '../../../shared/gemini'
+import { validateGptImageOptions, type GptImageOptions } from '../../../shared/gpt-image-options'
 import { fetchWithTimeout } from '../utils/fetch'
 import type { GptImageSize } from './enum'
 import { decodeImageBase64, getImageMimeType } from './image-files'
+import { nanoBananaNativeConfig, nanoBananaPrompt, processNanoBananaOutput } from './nano-banana-output'
 
 export interface GeminiImageRequestOptions {
   baseURL: string
@@ -21,6 +24,7 @@ export interface GeminiImageRequestOptions {
   size: GptImageSize
   imagePaths: string[]
   geminiSafetySettings?: GeminiSafetySettings
+  gptImageOptions?: GptImageOptions
 }
 
 export class GeminiApiError extends Error {
@@ -82,6 +86,21 @@ export async function buildGeminiImageRequest(options: GeminiImageRequestOptions
     safetySettings.push({ category, threshold })
   }
   const model = normalizeGeminiModel(options.model)
+  const output = options.gptImageOptions
+  const outputError = validateGptImageOptions(
+    output,
+    { model, baseURL: options.baseURL, engine: 'gemini-images' },
+    options.imagePaths.length,
+  )
+  if (outputError) throw new GeminiApiError(outputError, 400)
+  const nanoBanana3 = model === GEMINI_NANO_BANANA_3
+  const nativeConfig = nanoBanana3 ? nanoBananaNativeConfig('gemini', options.size, output) : undefined
+  const apiBase = geminiApiBaseURL(options.baseURL)
+  if (
+    (output?.outputFormat === 'layers' || output?.outputFormat === 'svg' || output?.transparentBackground) &&
+    apiBase.endsWith('/v1')
+  )
+    throw new GeminiApiError('Nano Banana 3 分层与透明背景需要 Gemini v1beta', 400)
   const capabilities = geminiImageCapabilities(model)
   if (!capabilities.sizes.includes(options.size))
     throw new GeminiApiError(`Gemini 模型 ${model} 仅支持 1K 分辨率`, 400)
@@ -91,7 +110,7 @@ export async function buildGeminiImageRequest(options: GeminiImageRequestOptions
     throw new GeminiApiError(`该 Gemini 模型最多使用 ${capabilities.maxReferences} 张参考图`, 400)
   const parts: Array<
     { text: string } | { inlineData: { mimeType: string; data: string } }
-  > = [{ text: options.prompt }]
+  > = [{ text: nanoBanana3 ? nanoBananaPrompt(options.prompt, output) : options.prompt }]
   const requestLimit = 20 * 1000 * 1000
   const fileSizes = await Promise.all(
     options.imagePaths.map(async (filename) => (await fs.stat(filename)).size),
@@ -110,9 +129,11 @@ export async function buildGeminiImageRequest(options: GeminiImageRequestOptions
     ...(safetySettings.length ? { safetySettings } : {}),
     generationConfig: {
       responseModalities: ['IMAGE'],
+      ...nativeConfig,
       imageConfig: {
-        ...(options.aspectRatio === 'auto' ? {} : { aspectRatio: options.aspectRatio }),
+        ...(options.aspectRatio === 'auto' || output?.outputFormat === 'layers' ? {} : { aspectRatio: options.aspectRatio }),
         ...(capabilities.sendImageSize ? { imageSize: options.size.toUpperCase() } : {}),
+        ...nativeConfig?.imageConfig,
       },
     },
   }
@@ -121,8 +142,9 @@ export async function buildGeminiImageRequest(options: GeminiImageRequestOptions
   if (Buffer.byteLength(serializedBody) >= requestLimit)
     throw new GeminiApiError('Gemini 请求超过 20 MB，请减少参考图数量或压缩图片', 400)
   return {
-    url: `${geminiApiBaseURL(options.baseURL)}/models/${encodeURIComponent(model)}:generateContent`,
+    url: `${apiBase}/models/${encodeURIComponent(model)}:generateContent`,
     serializedBody,
+    output,
   }
 }
 
@@ -141,7 +163,7 @@ function geminiNoImageMessage(reason: unknown, ratings?: any[]) {
   return `Gemini 未返回图片 (${reason})`
 }
 
-export function extractGeminiImageBuffers(payload: any): Buffer[] {
+export function extractGeminiImageBuffers(payload: any, onlySvg = false): Buffer[] {
   const buffers: Buffer[] = []
   const candidates = Array.isArray(payload?.candidates) ? payload.candidates : []
   const blockReason = payload?.promptFeedback?.blockReason
@@ -154,7 +176,7 @@ export function extractGeminiImageBuffers(payload: any): Buffer[] {
       if (part?.thought === true) continue
       const inline = part?.inlineData || part?.inline_data
       const mime = inline?.mimeType || inline?.mime_type
-      if (typeof inline?.data === 'string' && /^image\//.test(mime || '')) {
+      if (typeof inline?.data === 'string' && (onlySvg ? mime === 'image/svg+xml' : /^image\//.test(mime || ''))) {
         const raw = inline.data
         inline.data = undefined
         buffers.push(decodeImageBase64(raw))
@@ -165,7 +187,10 @@ export function extractGeminiImageBuffers(payload: any): Buffer[] {
     const candidate = candidates.find((item: any) =>
       ['SAFETY', 'IMAGE_SAFETY', 'PROHIBITED_CONTENT', 'IMAGE_PROHIBITED_CONTENT', 'BLOCKLIST'].includes(item?.finishReason),
     ) || candidates[0]
-    throw new GeminiApiError(geminiNoImageMessage(candidate?.finishReason, candidate?.safetyRatings), 502)
+    const message = onlySvg && candidate?.finishReason === 'STOP'
+      ? 'Gemini Nano Banana 3 未返回分层 SVG'
+      : geminiNoImageMessage(candidate?.finishReason, candidate?.safetyRatings)
+    throw new GeminiApiError(message, 502)
   }
   return buffers
 }
@@ -183,8 +208,9 @@ export async function generateGeminiImage(
     request.serializedBody,
   )
   const metadata = payload.usageMetadata
+  const buffers = extractGeminiImageBuffers(payload, request.output?.outputFormat === 'svg')
   return {
-    buffers: extractGeminiImageBuffers(payload),
+    buffers: await processNanoBananaOutput(buffers, request.output),
     responseId: typeof payload.responseId === 'string' ? payload.responseId : undefined,
     usage: metadata ? {
       input_tokens: metadata.promptTokenCount,

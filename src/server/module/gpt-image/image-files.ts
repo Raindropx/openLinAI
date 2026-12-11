@@ -110,8 +110,7 @@ function detectImageFormat(
     return MIME_FORMATS['image/tiff']
   }
 
-  const textPrefix = buffer.subarray(0, 1024).toString('utf8').trimStart()
-  if (/^(?:<\?xml[\s\S]*?)?<svg\b/i.test(textPrefix)) {
+  if (isSvgImage(buffer)) {
     return MIME_FORMATS['image/svg+xml']
   }
 
@@ -123,10 +122,16 @@ function detectImageFormat(
   return null
 }
 
+export function isSvgImage(buffer: Buffer) {
+  const prefix = buffer.subarray(0, 4096).toString('utf8').trimStart()
+  return /^(?:<\?xml[^?]*\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE\s+svg[^>]*>\s*)*<svg\b/i.test(prefix)
+}
+
 /** 清除 SVG 中可能在同源站点执行脚本或加载外部资源的内容。 */
 export function sanitizeSvg(buffer: Buffer): Buffer {
   let svg = buffer.toString('utf8')
   svg = svg
+    .replace(/<!DOCTYPE\s+svg[^>]*>/gi, '')
     .replace(
       /<(?:script|foreignObject|iframe|object|embed)\b[\s\S]*?<\/(?:script|foreignObject|iframe|object|embed)\s*>/gi,
       '',
@@ -137,8 +142,15 @@ export function sanitizeSvg(buffer: Buffer): Buffer {
     )
     .replace(/@import\s+[^;]+;?/gi, '')
     .replace(/\son[a-z]+\s*=\s*(["'])[\s\S]*?\1/gi, '')
-    .replace(/\s(?:href|xlink:href)\s*=\s*(["'])(?!#)[\s\S]*?\1/gi, '')
-    .replace(/url\(\s*(["']?)(?!#)[^)]+\1\s*\)/gi, 'none')
+    .replace(/\s(?:href|xlink:href)\s*=\s*(["'])([\s\S]*?)\1/gi, (attribute, _quote, value: string) =>
+      value.startsWith('#') || /^data:image\/(?:png;base64,iVBORw0KGgo|jpeg;base64,\/9j\/|webp;base64,UklGR)[a-z0-9+/=\s]+$/i.test(value)
+        ? attribute
+        : '',
+    )
+    .replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi,
+      (url, double: string | undefined, single: string | undefined, bare: string | undefined) =>
+        (double ?? single ?? bare)?.trim().startsWith('#') ? url : 'none',
+    )
   return Buffer.from(svg, 'utf8')
 }
 
@@ -251,6 +263,18 @@ export async function persistImageBuffers(
   return filenames
 }
 
+export async function downloadGeneratedImage(url: string) {
+  const response = await fetchWithTimeout(url, {}, 30000)
+  if (!response.ok) {
+    logger.error(`Failed to fetch image: ${url} (${response.status})`)
+    return
+  }
+  return {
+    mimeHint: response.headers.get('content-type'),
+    buffer: Buffer.from(await response.arrayBuffer()),
+  }
+}
+
 /** 把 data URL 或远程图片按真实格式落盘，返回文件名列表。 */
 export async function persistImages(
   imageUrls: string[],
@@ -268,13 +292,10 @@ export async function persistImages(
       mimeHint = url.slice(5, sepIndex)
       buffer = decodeImageBase64(url.slice(sepIndex + 8))
     } else {
-      const res = await fetchWithTimeout(url, {}, 30000)
-      if (!res.ok) {
-        logger.error(`Failed to fetch image: ${url} (${res.status})`)
-        continue
-      }
-      mimeHint = res.headers.get('content-type')
-      buffer = Buffer.from(await res.arrayBuffer())
+      const result = await downloadGeneratedImage(url)
+      if (!result) continue
+      mimeHint = result.mimeHint
+      buffer = result.buffer
     }
 
     const filename = await persistImageBuffer(

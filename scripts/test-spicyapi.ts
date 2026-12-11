@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { PNG } from 'pngjs'
+import sharp from 'sharp'
+import { SPICY_NANO_BANANA_3_EDIT, SPICY_NANO_BANANA_3_GENERATE, SPICY_NANO_BANANA_3_SVG } from '../src/shared/spicyapi'
 
 async function main() {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'linai-spicyapi-'))
@@ -17,6 +20,10 @@ async function main() {
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
     'base64',
   )
+  const sheet = new PNG({ width: 4, height: 4 })
+  sheet.data.set([0, 255, 255, 255])
+  const sheetPng = PNG.sync.write(sheet)
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg"><g><image href="data:image/png;base64,${sheetPng.toString('base64')}"/><image href="https://example.test/remote.png"/><text>Editable</text></g></svg>`
   const records = new Map<string, any>()
   for (const model of [seedream, qwen, otherLora]) {
     for (const edit of [false, true]) {
@@ -151,7 +158,8 @@ async function main() {
     }
     if (url.includes('/jobs/recordInfo?')) {
       const taskId = new URL(url).searchParams.get('taskId')!
-      const prompt = jobs.get(taskId).input.prompt
+      const job = jobs.get(taskId)
+      const prompt = job.input.prompt
       const count = (polls.get(taskId) || 0) + 1
       polls.set(taskId, count)
       if (prompt === 'retry' && count === 1) return json({ msg: 'busy' }, 503)
@@ -180,13 +188,20 @@ async function main() {
         data: {
           state: 'succeeded',
           output: {
-            assets: [{ mime: 'image/png', url: 'https://storage.test/result' }],
+            assets: job.model === SPICY_NANO_BANANA_3_SVG
+              ? [{ mime: 'image/svg+xml', url: 'https://storage.test/banana.svg' }]
+              : [{ mime: 'image/png', url: job.input.background === 'transparent'
+                ? 'https://storage.test/banana.png' : 'https://storage.test/result' }],
           },
           cost: '0.03',
           settled: prompt !== 'unsettled',
         },
       })
     }
+    if (url === 'https://storage.test/banana.png')
+      return new Response(sheetPng, { headers: { 'Content-Type': 'image/png' } })
+    if (url === 'https://storage.test/banana.svg')
+      return new Response(svg, { headers: { 'Content-Type': 'image/svg+xml' } })
     if (url === 'https://storage.test/result') {
       assert.equal(new Headers(init?.headers).has('Authorization'), false)
       return new Response(image, { headers: { 'Content-Type': 'image/png' } })
@@ -427,8 +442,70 @@ async function main() {
       /只接受 1 张参考图/,
     )
 
+    for (const [model, task] of [
+      [SPICY_NANO_BANANA_3_GENERATE, 'text-to-image'],
+      [SPICY_NANO_BANANA_3_EDIT, 'image-to-image'],
+      [SPICY_NANO_BANANA_3_SVG, 'svg-layering'],
+    ]) {
+      records.set(model, {
+        enabled: true, available: true, modality: 'image', tasks: [task],
+        inputSchema: {
+          required: model === SPICY_NANO_BANANA_3_EDIT ? ['prompt', 'image_urls'] : ['prompt'],
+          properties: {
+            prompt: { type: 'string', maxLength: 20000 },
+            aspect_ratio: { enum: ['1:1', '3:4'] },
+            ...(model !== SPICY_NANO_BANANA_3_GENERATE ? { image_urls: { maxItems: 14 } } : {}),
+            ...(model !== SPICY_NANO_BANANA_3_SVG ? {
+              background: { enum: ['auto', 'opaque', 'transparent'] },
+              output_format: { enum: ['png', 'jpeg'] },
+              resolution: { enum: ['1k', '2k', '4k'] },
+              official_fallback: { type: 'boolean' },
+            } : {}),
+          },
+        },
+      })
+    }
+    const banana = {
+      ...endpoint, id: 'spicy-banana', model: SPICY_NANO_BANANA_3_GENERATE,
+      editModel: SPICY_NANO_BANANA_3_EDIT, spicyResolution: undefined,
+      spicyLoras: undefined, spicySeed: undefined,
+    }
+    await updateConfig({ endpoints: [endpoint, banana] })
+    const bananaTrial = async (extra: Record<string, unknown>) => {
+      const response = await gptImageApi.request('/trial', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpointId: banana.id, prompt: 'banana', size: '2k', aspectRatio: 'auto', ...extra }),
+      })
+      return { status: response.status, data: await response.json() as any }
+    }
+    const transparent = await bananaTrial({ gptImageOptions: { transparentBackground: true } })
+    assert.equal(transparent.status, 200, transparent.data.error)
+    assert.deepEqual([...jobs.values()].at(-1).input, {
+      prompt: 'banana', resolution: '2k', output_format: 'png', background: 'transparent', official_fallback: true,
+    })
+    const animated = await bananaTrial({
+      images: template.images,
+      gptImageOptions: { outputFormat: 'gif', frameCount: 4, frameDurationMs: 90, transparentBackground: true },
+    })
+    assert.equal(animated.status, 200, animated.data.error)
+    const animation = await sharp(path.join(GENERATED_IMAGES_DIR, path.basename(animated.data.outputUrls[0])), { animated: true }).metadata()
+    assert.deepEqual(animation.delay, [90, 90, 90, 90])
+    assert.equal(animation.loop, 0)
+    assert.equal([...jobs.values()].at(-1).model, SPICY_NANO_BANANA_3_EDIT)
+    const layered = await bananaTrial({ images: template.images, gptImageOptions: { outputFormat: 'svg' } })
+    assert.equal(layered.status, 200, layered.data.error)
+    assert.deepEqual([...jobs.values()].at(-1), {
+      model: SPICY_NANO_BANANA_3_SVG, input: { prompt: 'banana', image_urls: ['spicy://f/file-1'] },
+    })
+    const outputSvg = await fs.readFile(path.join(GENERATED_IMAGES_DIR, path.basename(layered.data.outputUrls[0])), 'utf8')
+    assert.match(outputSvg, /data:image\/png;base64,/)
+    assert.doesNotMatch(outputSvg, /https:\/\/example\.test/)
+    const jobCount = jobs.size
+    assert.equal((await bananaTrial({ images: template.images, gptImageOptions: { outputFormat: 'layers' } })).status, 400)
+    assert.equal(jobs.size, jobCount)
+
     console.log(
-      'SpicyAPI checks passed: schema validation, all LoRA IDs, upload/commit, catalogs, idempotency, polling, billing, persistence, config, trial and saved-template routes',
+      'SpicyAPI offline integration checks passed: Nano Banana 3 transparency, GIF and layered SVG, LoRA schema, uploads, catalog, polling, billing, persistence and both generation routes.',
     )
   } finally {
     globalThis.fetch = originalFetch

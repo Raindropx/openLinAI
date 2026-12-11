@@ -5,7 +5,7 @@ import {
   GPT_IMAGE_GIF_MAX_FRAMES,
   gptImageSvgRestriction,
   supportsGptImageOptions,
-  usesLaoZhangNanoBanana3,
+  nanoBanana3Provider,
   validateGptImageOptions,
   type GptImageOptions,
 } from '../../../../../shared/gpt-image-options'
@@ -23,7 +23,7 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
   const endpoints = useEnabledImageEndpoints()
   const endpoint = endpoints.find((item) => item.id === endpointId)
   const nanoBanana3 =
-    endpoint && usesLaoZhangNanoBanana3(endpoint, imageCount > 0)
+    endpoint && nanoBanana3Provider(endpoint, imageCount > 0)
   const supported =
     endpoint && supportsGptImageOptions(endpoint, imageCount > 0)
   const hasOptions =
@@ -32,6 +32,7 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
   const error =
     endpoint && validateGptImageOptions(options, endpoint, imageCount, n)
   const format = options?.outputFormat || (nanoBanana3 ? undefined : 'png')
+  const layered = Boolean(nanoBanana3 && (format === 'svg' || format === 'layers'))
   const svgRestriction =
     endpoint && gptImageSvgRestriction(endpoint, imageCount > 0)
 
@@ -58,10 +59,16 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
           >
             <Select
               placeholder={nanoBanana3 ? t('模型默认') : 'PNG'}
-              allowClear={nanoBanana3}
+              allowClear={Boolean(nanoBanana3)}
               options={
                 nanoBanana3
-                  ? [{ value: 'gif', label: t('GIF 动图') }]
+                  ? [
+                      { value: 'gif', label: t('GIF 动图') },
+                      { value: 'svg', label: t('分层 SVG') },
+                      ...(nanoBanana3 === 'spicyapi' ? [] : [
+                        { value: 'layers', label: t('位图拆层') },
+                      ]),
+                    ]
                   : [
                       { value: 'png', label: 'PNG' },
                       { value: 'jpeg', label: 'JPEG' },
@@ -90,11 +97,15 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
                     undefined,
                   )
                 }
-                if (value === 'svg') form.setFieldValue('n', 1)
+                if (value === 'svg' || value === 'layers') {
+                  form.setFieldValue('n', 1)
+                  if (nanoBanana3)
+                    form.setFieldValue(['gptImageOptions', 'transparentBackground'], undefined)
+                }
               }}
             />
           </Form.Item>
-          {nanoBanana3 ? (
+          {nanoBanana3 && !layered && (
             <Form.Item
               name={['gptImageOptions', 'transparentBackground']}
               valuePropName="checked"
@@ -104,7 +115,8 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
             >
               <Switch />
             </Form.Item>
-          ) : (
+          )}
+          {!nanoBanana3 && (
             <Form.Item
               name={['gptImageOptions', 'complexity']}
               label={t('规划复杂度')}
@@ -124,6 +136,18 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
           {!nanoBanana3 && svgRestriction && error !== svgRestriction && (
             <div className="col-span-2 text-xs text-slate-400">
               {t(svgRestriction)}
+            </div>
+          )}
+          {format === 'layers' && nanoBanana3 && (
+            <div className="col-span-2 text-xs text-slate-400">
+              {t('上传一张图，在提示词中写明要拆出的元素。结果按背景、前景顺序保存为独立图片，每层单独计费。')}
+            </div>
+          )}
+          {layered && format === 'svg' && (
+            <div className="col-span-2 text-xs text-slate-400">
+              {nanoBanana3 === 'spicyapi'
+                ? t('由 SpicyAPI 的独立分层接口生成，按 SVG 单独计费。')
+                : t('使用 1K 或 2K 生成可编辑的分层 SVG，可添加参考图。')}
             </div>
           )}
           {format === 'gif' && (

@@ -88,6 +88,18 @@ async function main() {
         body.generationConfig.imageConfig.background === 'transparent'
       const mimeType = isBanana3 && !transparent ? 'image/jpeg' : 'image/png'
       const output = isBanana3 ? (transparent ? sheetPng : sheetJpeg) : image
+      const inline = (bytes: Buffer, mime: string) => ({
+        inlineData: { mimeType: mime, data: bytes.toString('base64') },
+      })
+      if (body.generationConfig.imageConfig.task === 'svg_layering') {
+        const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><g><image href="data:image/png;base64,${sheetPng.toString('base64')}"/><text>Editable</text></g></svg>`)
+        return json({ candidates: [{ content: { parts: [inline(sheetPng, 'image/png'), inline(svg, 'image/svg+xml')] } }] })
+      }
+      if (body.contents[0].parts[0].text.startsWith('Decompose the single input image')) {
+        return json({ candidates: [{ content: { parts: [
+          inline(sheetJpeg, 'image/jpeg'), inline(sheetPng, 'image/png'), inline(sheetPng, 'image/png'),
+        ] } }] })
+      }
       return json({
         candidates: [
           {
@@ -511,17 +523,33 @@ async function main() {
     assert.deepEqual([...pixels.subarray(20, 24)], [0, 255, 0, 255])
     assert.deepEqual([...pixels.subarray(36, 40)], [0, 0, 255, 255])
 
+    const layers = await trial({
+      images: ['/api/static/input/reference.png'],
+      gptImageOptions: { outputFormat: 'layers' },
+    }, bananaEndpoint)
+    assert.equal(layers.success, true, layers.error)
+    assert.deepEqual(layers.outputUrls.map((url: string) => path.extname(url)), ['.jpg', '.png', '.png'])
+    assert.equal(submissions.at(-1)!.body.generationConfig.imageConfig.aspectRatio, undefined)
+    const layeredSvg = await trial({
+      images: ['/api/static/input/reference.png'],
+      gptImageOptions: { outputFormat: 'svg' },
+    }, bananaEndpoint)
+    assert.equal(layeredSvg.success, true, layeredSvg.error)
+    assert.equal(layeredSvg.outputUrls.length, 1)
+    assert.match(layeredSvg.outputUrls[0], /\.svg$/)
+    assert.match((await savedOutput(layeredSvg.outputUrls[0])).toString(), /<image href="data:image\/png;base64,[^"\s]+"\/><text>Editable<\/text>/)
     const unsupportedStart = submissions.length
     assert.notEqual((await trial({ size: '8k' }, bananaEndpoint)).success, true)
     assert.equal(
       (
         await trial(
-          { gptImageOptions: { outputFormat: 'svg' } },
+          { size: '4k', gptImageOptions: { outputFormat: 'svg' } },
           bananaEndpoint,
         )
       ).success,
       false,
     )
+    assert.equal((await trial({ gptImageOptions: { outputFormat: 'layers' } }, bananaEndpoint)).success, false)
     assert.equal(submissions.length, unsupportedStart)
     await trial(
       { images: ['/api/static/input/reference.png'] },
@@ -711,7 +739,7 @@ async function main() {
       2,
     )
     console.log(
-      'LaoZhang offline integration checks passed: native requests, edits, Nano Banana 3 transparency and GIF, partial batches, no retries, balance, credentials, catalog and both generation routes.',
+      'LaoZhang offline integration checks passed: native requests, edits, Nano Banana 3 transparency, GIF and layers, partial batches, no retries, balance, credentials, catalog and both generation routes.',
     )
   } finally {
     globalThis.fetch = originalFetch

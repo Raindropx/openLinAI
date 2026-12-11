@@ -1,5 +1,6 @@
 export const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 export const GEMINI_IMAGE_MODEL = 'gemini-nano-banana-2.1'
+export const GEMINI_NANO_BANANA_3 = 'gemini-nano-banana-3'
 
 export const GEMINI_SAFETY_CATEGORIES = [
   'HARM_CATEGORY_HARASSMENT',
@@ -68,7 +69,7 @@ export function geminiImageCapabilities(model: string) {
       '9:16',
       '16:9',
       '21:9',
-      ...(/^gemini-(?:nano-banana-2\.1|3\.1-flash(?:-lite)?-image)(?:-|$)/.test(id)
+      ...(id === GEMINI_NANO_BANANA_3 || /^gemini-(?:nano-banana-2\.1|3\.1-flash(?:-lite)?-image)(?:-|$)/.test(id)
         ? ['1:4', '4:1', '1:8', '8:1'] : []),
     ],
     // The original 2.5 image model does not accept imageSize.

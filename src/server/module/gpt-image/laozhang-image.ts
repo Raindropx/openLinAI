@@ -70,7 +70,9 @@ async function runHandleLaoZhangImageGeneration(
         return filename
       }),
     )
-    const prompt = buildPromptWithAspectRatio(template)
+    const prompt = gptImageOptions?.outputFormat === 'layers'
+      ? template.prompt
+      : buildPromptWithAspectRatio(template)
     const request = {
       ...options,
       model,

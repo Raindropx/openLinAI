@@ -7,7 +7,7 @@ import { Button, Checkbox, Form, Input, InputNumber, Select } from 'antd'
 import classnames from 'classnames'
 import React, { lazy, Suspense, useEffect, useState } from 'react'
 import { geminiImageCapabilities } from '../../../../../shared/gemini'
-import { usesLaoZhangNanoBanana3 } from '../../../../../shared/gpt-image-options'
+import { nanoBanana3Provider } from '../../../../../shared/gpt-image-options'
 import { NANO_BANANA_3_EXTRA_RATIOS } from '../../../../../shared/laozhang'
 import {
   resolveImageEndpointId,
@@ -133,9 +133,10 @@ function AspectRatioFormItem({ className }: { className?: string }) {
   const form = Form.useFormInstance()
   const endpointId = Form.useWatch('endpointId', form)
   const images = Form.useWatch('images', form) as string[] | undefined
+  const format = Form.useWatch(['gptImageOptions', 'outputFormat'], form)
   const endpoint = endpoints.find((item) => item.id === endpointId)
   const nanoBanana3 =
-    endpoint && usesLaoZhangNanoBanana3(endpoint, Boolean(images?.length))
+    endpoint && nanoBanana3Provider(endpoint, Boolean(images?.length))
   let geminiRatios: string[] | undefined
   if (endpoint?.engine === 'gemini-images') {
     try {
@@ -153,6 +154,7 @@ function AspectRatioFormItem({ className }: { className?: string }) {
       rules={[{ required: true, message: t('请选择比例') }]}
     >
       <Select
+        disabled={format === 'layers'}
         options={[
           { label: '21:9', value: '21:9' },
           { label: '2:1', value: '2:1' },
@@ -202,6 +204,7 @@ function PromptOptionsFormItem({ className }: { className?: string }) {
 function CountFormItem({ className }: { className?: string }) {
   useAppLanguage()
   const format = Form.useWatch(['gptImageOptions', 'outputFormat'])
+  const singleRequest = format === 'svg' || format === 'layers'
 
   return (
     <Form.Item
@@ -211,8 +214,8 @@ function CountFormItem({ className }: { className?: string }) {
     >
       <InputNumber
         min={1}
-        max={format === 'svg' ? 1 : 8}
-        disabled={format === 'svg'}
+        max={singleRequest ? 1 : 8}
+        disabled={singleRequest}
         className=""
       />
     </Form.Item>

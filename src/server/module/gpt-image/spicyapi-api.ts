@@ -1,7 +1,7 @@
 import { checkGenerationCancelled } from '../../common/image-lifecycle'
 import crypto from 'crypto'
 import type { SpicyLora } from '../../../shared/spicyapi'
-import { spicyBaseURL } from '../../../shared/spicyapi'
+import { isSpicyNanoBanana3, SPICY_NANO_BANANA_3_SVG, spicyBaseURL } from '../../../shared/spicyapi'
 import { fetchWithTimeout } from '../utils/fetch'
 
 type JsonObject = Record<string, any>
@@ -97,21 +97,35 @@ export function buildSpicyImageBody(options: {
   images: string[]
   loras?: SpicyLora[]
   seed?: number
+  transparentBackground?: boolean
 }) {
   const { model, record, images } = options
   const properties = record.inputSchema.properties
   const input: JsonObject = { prompt: options.prompt }
-  const task = images.length ? 'image-to-image' : 'text-to-image'
+  const svg = model === SPICY_NANO_BANANA_3_SVG
+  const task = svg ? 'svg-layering' : images.length ? 'image-to-image' : 'text-to-image'
   if (!Array.isArray(record.tasks) || !record.tasks.includes(task))
     throw new Error(`SpicyAPI 模型 ${model} 不支持 ${task}`)
-  if (properties.aspect_ratio) input.aspect_ratio = options.aspectRatio
+  if (properties.aspect_ratio) {
+    if (
+      options.aspectRatio !== 'auto' ||
+      properties.aspect_ratio.enum?.includes('auto') ||
+      (!svg && !isSpicyNanoBanana3(model))
+    )
+      input.aspect_ratio = options.aspectRatio
+  }
   else if (options.aspectRatio !== '1:1')
     throw new Error(`SpicyAPI 模型 ${model} 不支持比例设置`)
   if (properties.resolution) input.resolution = options.resolution
-  else if (options.resolution !== '1k')
+  else if (!svg && options.resolution !== '1k')
     throw new Error(`SpicyAPI 模型 ${model} 不支持分辨率设置`)
-  if (properties.output_format?.enum?.includes('png'))
+  const format = svg ? 'svg' : 'png'
+  if (properties.output_format?.enum?.includes(format)) input.output_format = format
+  if (options.transparentBackground) {
+    input.background = 'transparent'
     input.output_format = 'png'
+    if (properties.official_fallback) input.official_fallback = true
+  }
   if (images.length) {
     if (properties.image_urls) input.image_urls = images
     else if (properties.image_url) {
@@ -324,7 +338,9 @@ export async function generateSpicyImage(options: {
                   typeof asset.url === 'string' &&
                   /^https?:\/\//.test(asset.url) &&
                   (typeof asset.mime !== 'string' ||
-                    asset.mime.startsWith('image/')),
+                    asset.mime.startsWith('image/') ||
+                    (options.body.model === SPICY_NANO_BANANA_3_SVG &&
+                      ['application/octet-stream', 'application/xml', 'text/xml'].includes(asset.mime))),
               )
               .map((asset: JsonObject) => asset.url as string)
           : []

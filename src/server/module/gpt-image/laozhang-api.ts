@@ -16,7 +16,7 @@ import type { GptImageEndpoint } from '../../common/config'
 import { fetchWithTimeout } from '../utils/fetch'
 import type { GptImageQuality, GptImageSize } from './enum'
 import { decodeImageBase64, getImageMimeType, readImageAsDataUrl } from './image-files'
-import { buildNanoBananaGifPrompt, encodeNanoBananaGif } from './nano-banana-gif'
+import { nanoBananaNativeConfig, nanoBananaPrompt, processNanoBananaOutput } from './nano-banana-output'
 
 async function readFileAsBlob(filename: string, mimeType: string): Promise<Blob> {
   if (typeof openAsBlob === 'function') {
@@ -179,11 +179,12 @@ export async function buildLaoZhangImageRequest(
       )[options.aspectRatio] || options.aspectRatio
     if (ratio !== 'auto' && !supportedRatios.includes(ratio))
       throw new Error(`该 Nano Banana 模型不支持比例 ${ratio}`)
-    const output = options.gptImageOptions
-    const prompt =
-      nanoBanana3 && output?.outputFormat === 'gif'
-        ? buildNanoBananaGifPrompt(options.prompt, output)
-        : options.prompt
+    const nativeConfig = nanoBanana3
+      ? nanoBananaNativeConfig('laozhang', options.size, options.gptImageOptions)
+      : undefined
+    const prompt = nanoBanana3
+      ? nanoBananaPrompt(options.prompt, options.gptImageOptions)
+      : options.prompt
     const parts: unknown[] = [{ text: prompt }]
     for (const filename of options.imagePaths)
       parts.push({
@@ -198,12 +199,12 @@ export async function buildLaoZhangImageRequest(
         contents: [{ role: 'user', parts }],
         generationConfig: {
           responseModalities: ['IMAGE'],
+          ...nativeConfig,
           imageConfig: {
-            ...(ratio !== 'auto' ? { aspectRatio: ratio } : {}),
+            ...(ratio !== 'auto' && options.gptImageOptions?.outputFormat !== 'layers'
+              ? { aspectRatio: ratio } : {}),
             ...(!standard ? { imageSize: options.size.toUpperCase() } : {}),
-            ...(nanoBanana3 && output?.transparentBackground
-              ? { background: 'transparent' }
-              : {}),
+            ...nativeConfig?.imageConfig,
           },
         },
       },
@@ -394,22 +395,19 @@ export async function generateLaoZhangImage(
   const urls = extractLaoZhangImages(payload)
   if (!urls.length)
     throw new Error('老张未返回图片，请检查调用日志；重试会提交新的付费请求')
-  if (
-    normalizeLaoZhangModel(options.model) === LAOZHANG_NANO_BANANA_3 &&
-    options.gptImageOptions?.outputFormat === 'gif'
-  ) {
-    const [sheet] = urls
-    if (
-      urls.length !== 1 ||
-      sheet.kind !== 'buffer' ||
-      !/^image\/(png|jpeg)$/.test(sheet.mimeHint || '')
-    )
-      throw new Error('Nano Banana 3 未返回单张 PNG 或 JPEG 帧图，无法合成 GIF')
-    const buffer = await encodeNanoBananaGif(
-      sheet.buffer,
-      options.gptImageOptions,
-    )
-    return [{ kind: 'buffer' as const, buffer, mimeHint: 'image/gif' }]
+  if (normalizeLaoZhangModel(options.model) === LAOZHANG_NANO_BANANA_3) {
+    const output = options.gptImageOptions
+    if (output?.outputFormat === 'gif' || output?.outputFormat === 'layers' || output?.transparentBackground) {
+      const buffers = urls.flatMap((item) => item.kind === 'buffer' ? [item.buffer] : [])
+      const processed = await processNanoBananaOutput(buffers, output)
+      if (output.outputFormat === 'gif')
+        return [{ kind: 'buffer' as const, buffer: processed[0], mimeHint: 'image/gif' }]
+    }
+    if (output?.outputFormat === 'svg') {
+      const svg = urls.filter((item) => item.kind === 'buffer' && item.mimeHint === 'image/svg+xml')
+      if (!svg.length) throw new Error('老张 Nano Banana 3 未返回分层 SVG')
+      return svg
+    }
   }
   return urls
 }
