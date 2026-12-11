@@ -36,7 +36,12 @@ const inUseVideoEndpoints = async () =>
 
 export async function serveLocalVideo(
   id: string,
-  options: { range?: string; download?: boolean; head?: boolean } = {},
+  options: {
+    range?: string
+    download?: boolean
+    head?: boolean
+    ifNoneMatch?: string | null
+  } = {},
 ) {
   const { video } = await videoManager.task(id)
   if (!video.result?.localFileId)
@@ -52,12 +57,22 @@ export async function serveLocalVideo(
   }
   const { handle, stat } = opened
   const mime = video.result.mimeType || 'video/mp4'
+  const etag = `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`
   const headers: Record<string, string> = {
     'Content-Type': mime,
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'private, no-store',
+    ETag: etag,
     'X-Content-Type-Options': 'nosniff',
     'Content-Disposition': `${options.download ? 'attachment' : 'inline'}; filename="video-${id}.${mime === 'video/webm' ? 'webm' : 'mp4'}"`,
+  }
+  if (
+    !options.range &&
+    options.ifNoneMatch &&
+    options.ifNoneMatch.split(',').some((tag) => tag.trim() === etag)
+  ) {
+    await handle.close()
+    return new Response(null, { status: 304, headers })
   }
   let range: ReturnType<typeof parseVideoRange>
   try {
@@ -81,7 +96,12 @@ export async function serveLocalVideo(
     options.head
       ? null
       : (Readable.toWeb(
-          handle.createReadStream({ start: range.start, end: range.end }),
+          handle.createReadStream({
+            start: range.start,
+            end: range.end,
+            highWaterMark: 64 * 1024,
+          }),
+          { strategy: new ByteLengthQueuingStrategy({ highWaterMark: 64 * 1024 }) },
         ) as ReadableStream<Uint8Array>),
     { status: range.partial ? 206 : 200, headers },
   )
@@ -173,7 +193,7 @@ export const videoApi = new Hono()
     async (c) => {
       try {
         const input = c.req.valid('json')
-        const saved = (await videoEndpointSettings.read()).find(
+        const saved = (await videoEndpointSettings.read(true)).find(
           (endpoint) => endpoint.id === input.id,
         )
         const sameDestination =
@@ -210,7 +230,7 @@ export const videoApi = new Hono()
         const input = c.req.valid('json')
         if (input.protocol !== 'comfyui')
           throw new Error('此连接测试用于 ComfyUI 端点')
-        const saved = (await videoEndpointSettings.read()).find(
+        const saved = (await videoEndpointSettings.read(true)).find(
           (endpoint) => endpoint.id === input.id,
         )
         const sameDestination =
@@ -308,6 +328,7 @@ export const videoApi = new Hono()
     serveLocalVideo(c.req.valid('param').id, {
       range: c.req.header('Range'),
       head: c.req.method === 'HEAD',
+      ifNoneMatch: c.req.header('if-none-match'),
     }),
   )
   .get('/:id/download', zValidator('param', idSchema), (c) =>
@@ -315,6 +336,7 @@ export const videoApi = new Hono()
       range: c.req.header('Range'),
       download: true,
       head: c.req.method === 'HEAD',
+      ifNoneMatch: c.req.header('if-none-match'),
     }),
   )
   .get(
@@ -382,7 +404,9 @@ export const videoApi = new Hono()
           transfer.destroy(),
         )
         return new Response(
-          Readable.toWeb(transfer) as ReadableStream<Uint8Array>,
+          Readable.toWeb(transfer, {
+            strategy: new ByteLengthQueuingStrategy({ highWaterMark: 64 * 1024 }),
+          }) as ReadableStream<Uint8Array>,
           { headers },
         )
       } catch (error) {

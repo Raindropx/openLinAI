@@ -3,7 +3,10 @@ import fs from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { PNG } from 'pngjs'
+import sharp from 'sharp'
 import type { GptImageModeration } from '../src/server/module/gpt-image/enum'
+import { LAOZHANG_NANO_BANANA_3 as nanoBanana3 } from '../src/shared/laozhang'
 
 async function main() {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'linai-laozhang-'))
@@ -14,6 +17,22 @@ async function main() {
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
     'base64',
   )
+  const sheet = new PNG({ width: 4, height: 4 })
+  const colors = [
+    [255, 0, 0],
+    [0, 255, 0],
+    [0, 0, 255],
+    [255, 255, 0],
+  ]
+  for (let y = 0; y < sheet.height; y++) {
+    for (let x = 0; x < sheet.width; x++) {
+      const color = colors[Math.floor(y / 2) * 2 + Math.floor(x / 2)]
+      const alpha = (x === 2 && y === 0) || (x === 0 && y === 2) ? 0 : 255
+      sheet.data.set([...color, alpha], (y * sheet.width + x) * 4)
+    }
+  }
+  const sheetPng = PNG.sync.write(sheet)
+  const sheetJpeg = await sharp(sheetPng).jpeg().toBuffer()
   const submissions: Array<{ url: string; body: any; contentType?: string }> =
     []
   let partialAttempts = 0
@@ -42,6 +61,7 @@ async function main() {
         data: [
           'gpt-image-2-vip',
           'gemini-3.1-flash-image',
+          nanoBanana3,
           'seedream-5-0-flash-260915',
           'flux-2-pro',
           'gpt-5.6-luna',
@@ -62,7 +82,12 @@ async function main() {
     }
     if (body.prompt === 'partial' && ++partialAttempts === 1)
       return json({ error: { message: 'Mock failure' } }, 503)
-    if (req.url?.includes(':generateContent'))
+    if (req.url?.includes(':generateContent')) {
+      const isBanana3 = req.url.includes(nanoBanana3)
+      const transparent =
+        body.generationConfig.imageConfig.background === 'transparent'
+      const mimeType = isBanana3 && !transparent ? 'image/jpeg' : 'image/png'
+      const output = isBanana3 ? (transparent ? sheetPng : sheetJpeg) : image
       return json({
         candidates: [
           {
@@ -71,14 +96,14 @@ async function main() {
                 {
                   thought: true,
                   inlineData: {
-                    mimeType: 'image/png',
-                    data: image.toString('base64'),
+                    mimeType,
+                    data: output.toString('base64'),
                   },
                 },
                 {
                   inlineData: {
-                    mimeType: 'image/png',
-                    data: image.toString('base64'),
+                    mimeType,
+                    data: output.toString('base64'),
                   },
                 },
               ],
@@ -86,6 +111,7 @@ async function main() {
           },
         ],
       })
+    }
     if (body.model?.startsWith('seedream-'))
       return json({ data: [{ url: 'https://api.laozhang.ai/image.png' }] })
     return json({
@@ -392,6 +418,111 @@ async function main() {
       submissions.at(-1)!.body.contents[0].parts[1].inlineData.data,
       image.toString('base64'),
     )
+    const bananaEndpoint = { ...endpoint, model: nanoBanana3 }
+    const savedOutput = (url: string) =>
+      fs.readFile(path.join(GENERATED_IMAGES_DIR, path.basename(url)))
+    for (const size of ['1k', '2k', '4k']) {
+      for (const edit of [false, true]) {
+        const generated = await trial(
+          {
+            size,
+            aspectRatio: '8:1',
+            images: edit ? ['/api/static/input/reference.png'] : [],
+            gptImageOptions: edit ? { transparentBackground: true } : undefined,
+          },
+          edit ? { ...endpoint, editModel: nanoBanana3 } : bananaEndpoint,
+        )
+        assert.equal(generated.success, true, generated.error)
+        const submission = submissions.at(-1)!
+        assert.equal(
+          submission.url,
+          `/v1beta/models/${nanoBanana3}:generateContent`,
+        )
+        assert.deepEqual(submission.body.generationConfig.imageConfig, {
+          aspectRatio: '8:1',
+          imageSize: size.toUpperCase(),
+          ...(edit ? { background: 'transparent' } : {}),
+        })
+        const parts = submission.body.contents[0].parts
+        assert.deepEqual(
+          parts.slice(1),
+          edit
+            ? [
+                {
+                  inlineData: {
+                    mimeType: 'image/png',
+                    data: image.toString('base64'),
+                  },
+                },
+              ]
+            : [],
+        )
+        assert.deepEqual(
+          await savedOutput(generated.outputUrls[0]),
+          edit ? sheetPng : sheetJpeg,
+        )
+      }
+    }
+    const gifStart = submissions.length
+    const animated = await trial(
+      {
+        size: '2k',
+        gptImageOptions: {
+          outputFormat: 'gif',
+          transparentBackground: true,
+          frameCount: 3,
+          frameDurationMs: 120,
+        },
+      },
+      bananaEndpoint,
+    )
+    assert.equal(animated.success, true, animated.error)
+    assert.equal(submissions.length, gifStart + 1)
+    const gifRequest = submissions.at(-1)!.body
+    assert.equal(gifRequest.generationConfig.imageConfig.imageSize, '2K')
+    assert.equal(
+      gifRequest.generationConfig.imageConfig.background,
+      'transparent',
+    )
+    assert.match(
+      gifRequest.contents[0].parts[0].text,
+      /2 by 2 grid[\s\S]*3 consecutive frames/,
+    )
+    const gif = await savedOutput(animated.outputUrls[0])
+    const animation = sharp(gif, { animated: true })
+    const { pages, width, pageHeight, loop, delay } = await animation.metadata()
+    assert.deepEqual(
+      { pages, width, pageHeight, loop, delay },
+      {
+        pages: 3,
+        width: 2,
+        pageHeight: 2,
+        loop: 0,
+        delay: [120, 120, 120],
+      },
+    )
+    const pixels = await animation.ensureAlpha().raw().toBuffer()
+    assert.deepEqual([...pixels.subarray(0, 4)], [255, 0, 0, 255])
+    assert.equal(
+      pixels[16 + 3],
+      0,
+      'Transparent pixels must clear the previous frame',
+    )
+    assert.deepEqual([...pixels.subarray(20, 24)], [0, 255, 0, 255])
+    assert.deepEqual([...pixels.subarray(36, 40)], [0, 0, 255, 255])
+
+    const unsupportedStart = submissions.length
+    assert.notEqual((await trial({ size: '8k' }, bananaEndpoint)).success, true)
+    assert.equal(
+      (
+        await trial(
+          { gptImageOptions: { outputFormat: 'svg' } },
+          bananaEndpoint,
+        )
+      ).success,
+      false,
+    )
+    assert.equal(submissions.length, unsupportedStart)
     await trial(
       { images: ['/api/static/input/reference.png'] },
       { ...endpoint, model: 'seedream-5-0-flash-260915' },
@@ -451,19 +582,24 @@ async function main() {
       .split('x')
       .map(Number)
     assert.ok(seedDimensions[0] * seedDimensions[1] >= 3686400)
-    assert.equal(
+    assert.deepEqual(
       extractLaoZhangImages({
         candidates: [
           {
             content: {
               parts: [
-                { inline_data: { mime_type: 'image/webp', data: 'YQ==' } },
+                {
+                  inline_data: {
+                    mime_type: 'image/png',
+                    data: image.toString('base64'),
+                  },
+                },
               ],
             },
           },
         ],
       })[0],
-      'data:image/webp;base64,YQ==',
+      { kind: 'buffer', mimeHint: 'image/png', buffer: image },
     )
     assert.deepEqual(
       await fetchLaoZhangBalance(endpoint.baseURL, 'test-access-token'),
@@ -507,6 +643,7 @@ async function main() {
       [
         'gpt-image-2-vip',
         'gemini-3.1-flash-image',
+        nanoBanana3,
         'seedream-5-0-flash-260915',
       ],
     )
@@ -536,8 +673,45 @@ async function main() {
       }),
     })
     assert.equal(((await generated.json()) as any).success, true)
+    const animationTemplate = await templateManager.addTemplate({
+      title: 'animation edit',
+      prompt: 'mock',
+      images: ['/api/static/input/reference.png'],
+      aspectRatio: 'auto',
+      usageType: 'image',
+      n: 1,
+      gptImageOptions: { outputFormat: 'gif', frameCount: 2 },
+    })
+    updateConfig({ endpoints: [{ ...endpoint, editModel: nanoBanana3 }] })
+    const animationEdit = await app.request('/api/gptImage/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpointId: 'lao',
+        templateId: animationTemplate.id,
+        size: '4k',
+        quality: 'medium',
+      }),
+    })
+    const animationEditResult = (await animationEdit.json()) as any
+    assert.equal(animationEditResult.success, true, animationEditResult.error)
+    assert.deepEqual(submissions.at(-1)!.body.generationConfig.imageConfig, {
+      imageSize: '4K',
+    })
+    assert.equal(
+      submissions.at(-1)!.body.contents[0].parts[1].inlineData.data,
+      image.toString('base64'),
+    )
+    assert.equal(
+      (
+        await sharp(await savedOutput(animationEditResult.outputUrls[0]), {
+          animated: true,
+        }).metadata()
+      ).pages,
+      2,
+    )
     console.log(
-      'LaoZhang offline integration checks passed: native requests, multipart edits, image saving, partial batches, no retries, balance, credentials, catalog and both generation routes.',
+      'LaoZhang offline integration checks passed: native requests, edits, Nano Banana 3 transparency and GIF, partial batches, no retries, balance, credentials, catalog and both generation routes.',
     )
   } finally {
     globalThis.fetch = originalFetch

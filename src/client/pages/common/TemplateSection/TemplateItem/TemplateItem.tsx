@@ -1,5 +1,5 @@
 import { PictureOutlined } from '@ant-design/icons'
-import { Card, Checkbox, Image, Tooltip, message } from 'antd'
+import { Card, Checkbox, Tooltip, message } from 'antd'
 import copy from 'copy-to-clipboard'
 import dayjs from 'dayjs'
 import { useState, type DragEvent } from 'react'
@@ -7,6 +7,7 @@ import { TaskTemplate } from '../../../../../server/common/template-manager'
 import { t, useAppLanguage } from '../../../../i18n'
 import { localizeSampleTemplate } from '../../../../presets/sample-templates'
 import { ImageGroup } from '../../../../pages/common/components/ImageGroup'
+import { ThumbnailImage } from '../../components/ThumbnailImage'
 import { TemplateItemHeader } from './TemplateItemHeader'
 
 interface TemplateItemProps {
@@ -114,10 +115,10 @@ export function TemplateItem({
         <div className="flex h-full flex-row sm:flex-col">
           <div className="template-card-media relative h-[112px] w-[92px] shrink-0 overflow-hidden border-r sm:aspect-[4/3] sm:h-auto sm:w-auto sm:border-r-0 sm:border-b">
             {template.images?.[0] ? (
-              <Image
+              <ThumbnailImage
                 src={template.images[0]}
                 alt={shownTemplate.title || t('模板预览')}
-                preview={!selectionMode}
+                preview={selectionMode ? false : { src: template.images[0] }}
                 classNames={{
                   root: 'w-full h-full',
                   image: 'w-full! h-full! object-cover',

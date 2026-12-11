@@ -10,7 +10,6 @@ import {
 import {
   Button,
   Empty,
-  Image,
   Input,
   Popconfirm,
   Select,
@@ -19,9 +18,15 @@ import {
   Tooltip,
 } from 'antd'
 import dayjs from 'dayjs'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import type { StoredCharacterCard } from '../../../../server/common/character-card-manager'
 import { t, useAppLanguage } from '../../../i18n'
+import { ThumbnailImage } from '../components/ThumbnailImage'
+
+const zhCollator = new Intl.Collator('zh-CN', {
+  numeric: true,
+  sensitivity: 'base',
+})
 
 type SortField = 'updatedAt' | 'createdAt' | 'name' | 'format'
 
@@ -74,6 +79,7 @@ export function CharacterCardLibrary({
   useAppLanguage()
 
   const [keyword, setKeyword] = useState('')
+  const deferredKeyword = useDeferredValue(keyword)
   const [sortField, setSortField] = useState<SortField>('updatedAt')
   const [sortDesc, setSortDesc] = useState(true)
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
@@ -82,7 +88,7 @@ export function CharacterCardLibrary({
   const sentinelRef = useRef<HTMLDivElement | null>(null)
 
   const sortedCards = useMemo(() => {
-    const normalized = keyword.trim().toLocaleLowerCase('zh-CN')
+    const normalized = deferredKeyword.trim().toLocaleLowerCase('zh-CN')
     const filtered = normalized
       ? cards.filter((card) =>
           [card.name, card.format].some((value) =>
@@ -94,7 +100,7 @@ export function CharacterCardLibrary({
     return filtered.sort((a, b) => {
       let cmp = 0
       if (sortField === 'name') {
-        cmp = (a.name || '').localeCompare(b.name || '', 'zh-CN')
+        cmp = zhCollator.compare(a.name || '', b.name || '')
       } else if (sortField === 'format') {
         cmp = a.format.localeCompare(b.format)
       } else {
@@ -102,12 +108,12 @@ export function CharacterCardLibrary({
       }
       return cmp * dir
     })
-  }, [cards, keyword, sortField, sortDesc])
+  }, [cards, deferredKeyword, sortField, sortDesc])
 
   // 筛选或排序条件变化时重置分页
   useEffect(() => {
     setVisibleCount(PAGE_SIZE)
-  }, [keyword, sortField, sortDesc, cards])
+  }, [deferredKeyword, sortField, sortDesc, cards])
 
   const visibleCards = sortedCards.slice(0, visibleCount)
   const hasMore = visibleCards.length < sortedCards.length
@@ -195,9 +201,10 @@ export function CharacterCardLibrary({
                   >
                     <div className="relative aspect-[2/3] overflow-hidden bg-[#111318]">
                       {item.format === 'png' && item.imageUrl ? (
-                        <Image
+                        <ThumbnailImage
                           src={item.imageUrl}
                           alt={item.name}
+                          preview={{ src: item.imageUrl }}
                           classNames={{
                             root: 'h-full! w-full!',
                             image: 'h-full! w-full! object-cover',

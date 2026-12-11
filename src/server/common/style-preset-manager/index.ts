@@ -23,7 +23,7 @@ class StylePresetManager {
   }
 
   async getAll() {
-    const items = (await this.store.read()) ?? []
+    const items = (await this.store.read(true)) ?? []
     return items.map((item) => ({ ...item, origin: item.origin ?? 'custom' }))
   }
 
@@ -41,7 +41,9 @@ class StylePresetManager {
       createdAt: now,
       updatedAt: now,
     }
-    await this.store.mutate((items) => [...items, preset])
+    await this.store.mutate((items) => [...items, preset], {
+      copyOnWrite: true,
+    })
     return preset
   }
 
@@ -50,22 +52,27 @@ class StylePresetManager {
     input: Pick<CustomStylePreset, 'name' | 'prompt'>,
   ): Promise<CustomStylePreset | null> {
     let updated: CustomStylePreset | null = null
-    await this.store.mutate((items) =>
-      items.map((item) => {
-        if (item.id !== id) return item
-        updated = { ...item, ...input, updatedAt: Date.now() }
-        return updated
-      }),
+    await this.store.mutate(
+      (items) =>
+        items.map((item) => {
+          if (item.id !== id) return item
+          updated = { ...item, ...input, updatedAt: Date.now() }
+          return updated
+        }),
+      { copyOnWrite: true },
     )
     return updated
   }
 
   async delete(id: string) {
     let deleted = false
-    await this.store.mutate((items) => {
-      deleted = items.some((item) => item.id === id)
-      return items.filter((item) => item.id !== id)
-    })
+    await this.store.mutate(
+      (items) => {
+        deleted = items.some((item) => item.id === id)
+        return items.filter((item) => item.id !== id)
+      },
+      { copyOnWrite: true },
+    )
     return deleted
   }
 }

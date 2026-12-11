@@ -8,8 +8,8 @@ const file = path.join(getDataDir(), 'pending-images.json')
 const store = new SafeJsonStore<string[]>(file)
 const pattern = /^\/api\/static\/images\/input\/([a-z0-9_-]+\.(?:png|webp|jpe?g|gif|avif|tiff?|svg))$/i
 
-export async function getPendingImages() {
-  const value = await store.read()
+export async function getPendingImages(shared = false) {
+  const value = await store.read(shared)
   if (!value && await fs.pathExists(file)) throw new Error('待使用图库数据损坏，已保留备份')
   if (value && (!Array.isArray(value) || value.some((url) => typeof url !== 'string' || !pattern.test(url))))
     throw new Error('待使用图库数据格式无效')
@@ -19,7 +19,7 @@ export async function getPendingImages() {
 /** Apply intents on the server; concurrent devices cannot overwrite one another's lists. */
 export async function changePendingImages(action: 'add' | 'remove', urls: string[]) {
   return withImageLifecycle(async () => {
-    await getPendingImages()
+    await getPendingImages(true)
     const normalized: string[] = []
     if (action === 'add') {
       // Validate the whole batch before any image conversion or list mutation.
@@ -41,6 +41,12 @@ export async function changePendingImages(action: 'add' | 'remove', urls: string
       }
     } else normalized.push(...urls.filter((url) => pattern.test(url)))
     const target = new Set(normalized)
-    return store.mutate((list) => action === 'add' ? [...new Set([...list, ...normalized])] : list.filter((url) => !target.has(url)))
+    return store.mutate(
+      (list) =>
+        action === 'add'
+          ? [...new Set([...list, ...normalized])]
+          : list.filter((url) => !target.has(url)),
+      { copyOnWrite: true },
+    )
   })
 }

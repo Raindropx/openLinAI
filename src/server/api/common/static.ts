@@ -102,6 +102,8 @@ const staticApi = new Hono()
         filename,
         thumb: thumb === 'true',
         headOnly: c.req.method === 'HEAD',
+        ifNoneMatch: c.req.header('If-None-Match'),
+        signal: c.req.raw.signal,
       })
 
       if (!result) {
@@ -136,6 +138,8 @@ const staticApi = new Hono()
         filename,
         thumb: thumb === 'true',
         headOnly: c.req.method === 'HEAD',
+        ifNoneMatch: c.req.header('If-None-Match'),
+        signal: c.req.raw.signal,
       })
 
       if (!result) {

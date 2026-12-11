@@ -1,8 +1,17 @@
 import { PNG } from 'pngjs'
-import { cropAndResizeImage, decodeImageRgba } from '../../common/static/imageProcessor'
+import {
+  cropAndResizeImage,
+  decodeImageRgba,
+  encodeRgbaToPng,
+} from '../../common/static/imageProcessor'
 
 const FOCUSED_SIZE = 1024
 const DEFAULT_FEATHER_PIXELS = 20
+// Fixed-point scale for capped distance transform (max distance 65 * 256 = 16,640 < 65,535).
+const DIST_SCALE = 256
+const DIST_ORTHO = DIST_SCALE
+const DIST_DIAG = Math.round(Math.SQRT2 * DIST_SCALE)
+const DIST_MAX = 65 * DIST_SCALE
 
 export interface FocusedInpaint {
   left: number
@@ -11,6 +20,8 @@ export interface FocusedInpaint {
   height: number
   targetWidth: number
   targetHeight: number
+  imageBuffer: Buffer
+  maskBuffer: Buffer
   image: string
   mask: string
 }
@@ -20,7 +31,13 @@ type BlendMode = 'strict' | 'soft'
 const featherRadius = (pixels: number) => Math.max(4, Math.min(32, Math.round(pixels)))
 
 /** Keep the painted selection opaque, then feather only the outer edge of its halo. */
-function controlledSoftBlendMask(selection: Uint8Array, width: number, height: number, reach: number, featherPixels: number) {
+function controlledSoftBlendMask(
+  selection: Uint8Array,
+  width: number,
+  height: number,
+  reach: number,
+  featherPixels: number,
+) {
   const distances = maskDistances(selection, width, height, false)
   const feather = Math.max(0, Math.min(reach, Math.round(featherPixels)))
   const weights = new Float32Array(selection.length)
@@ -29,7 +46,7 @@ function controlledSoftBlendMask(selection: Uint8Array, width: number, height: n
       weights[i] = 1
       continue
     }
-    const distance = distances[i]
+    const distance = distances[i] / DIST_SCALE
     if (distance > reach) continue
     if (feather === 0 || distance <= reach - feather) {
       weights[i] = 1
@@ -77,67 +94,96 @@ function softBlendMask(selection: Uint8Array, width: number, height: number, rad
   return output
 }
 
-function cropSelection(mask: PNG, left: number, top: number, width: number, height: number) {
-  const selection = new Uint8Array(width * height)
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++)
-      selection[y * width + x] = selected(mask.data, ((top + y) * mask.width + left + x) * 4) ? 1 : 0
-  }
-  return selection
-}
-
 function selected(data: Buffer, offset: number) {
   return data[offset] > 127 && data[offset + 1] > 127 && data[offset + 2] > 127 && data[offset + 3] > 127
 }
 
-/** Capped, eight-neighbour distance, in original-image pixels. */
+function cropSelectionFromMaskBuffer(
+  maskBuffer: Buffer,
+  expectedWidth: number,
+  expectedHeight: number,
+  left: number,
+  top: number,
+  cropWidth: number,
+  cropHeight: number,
+) {
+  const parsedMask = PNG.sync.read(maskBuffer)
+  if (parsedMask.width !== expectedWidth || parsedMask.height !== expectedHeight)
+    throw new Error('局部重绘遮罩尺寸与参考图不一致')
+  const selection = new Uint8Array(cropWidth * cropHeight)
+  for (let y = 0; y < cropHeight; y++) {
+    for (let x = 0; x < cropWidth; x++) {
+      selection[y * cropWidth + x] = selected(
+        parsedMask.data,
+        ((top + y) * parsedMask.width + left + x) * 4,
+      )
+        ? 1
+        : 0
+    }
+  }
+  return selection
+}
+
+/** Capped, eight-neighbour distance in fixed-point (1/256 original-image pixels). */
 function maskDistances(selection: Uint8Array, width: number, height: number, inside: boolean) {
-  const distances = new Float32Array(selection.length)
+  const distances = new Uint16Array(selection.length)
   for (let i = 0; i < selection.length; i++)
-    distances[i] = Boolean(selection[i]) === inside ? 65 : 0
+    distances[i] = Boolean(selection[i]) === inside ? DIST_MAX : 0
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const i = y * width + x
-      if (x > 0) distances[i] = Math.min(distances[i], distances[i - 1] + 1)
+      let d = distances[i]
+      if (x > 0 && distances[i - 1] + DIST_ORTHO < d) d = distances[i - 1] + DIST_ORTHO
       if (y > 0) {
-        distances[i] = Math.min(distances[i], distances[i - width] + 1)
-        if (x > 0) distances[i] = Math.min(distances[i], distances[i - width - 1] + Math.SQRT2)
-        if (x + 1 < width) distances[i] = Math.min(distances[i], distances[i - width + 1] + Math.SQRT2)
+        if (distances[i - width] + DIST_ORTHO < d) d = distances[i - width] + DIST_ORTHO
+        if (x > 0 && distances[i - width - 1] + DIST_DIAG < d) d = distances[i - width - 1] + DIST_DIAG
+        if (x + 1 < width && distances[i - width + 1] + DIST_DIAG < d) d = distances[i - width + 1] + DIST_DIAG
       }
+      distances[i] = d
     }
   }
   for (let y = height - 1; y >= 0; y--) {
     for (let x = width - 1; x >= 0; x--) {
       const i = y * width + x
-      if (x + 1 < width) distances[i] = Math.min(distances[i], distances[i + 1] + 1)
+      let d = distances[i]
+      if (x + 1 < width && distances[i + 1] + DIST_ORTHO < d) d = distances[i + 1] + DIST_ORTHO
       if (y + 1 < height) {
-        distances[i] = Math.min(distances[i], distances[i + width] + 1)
-        if (x > 0) distances[i] = Math.min(distances[i], distances[i + width - 1] + Math.SQRT2)
-        if (x + 1 < width) distances[i] = Math.min(distances[i], distances[i + width + 1] + Math.SQRT2)
+        if (distances[i + width] + DIST_ORTHO < d) d = distances[i + width] + DIST_ORTHO
+        if (x > 0 && distances[i + width - 1] + DIST_DIAG < d) d = distances[i + width - 1] + DIST_DIAG
+        if (x + 1 < width && distances[i + width + 1] + DIST_DIAG < d) d = distances[i + width + 1] + DIST_DIAG
       }
+      distances[i] = d
     }
   }
   return distances
 }
 
 /** Each disconnected selection needs an opaque core, even with a wide feather. */
-function featherLimits(selection: Uint8Array, distances: Float32Array, width: number, height: number, requested: number) {
-  const limits = new Float32Array(selection.length)
+function featherLimits(
+  selection: Uint8Array,
+  distances: Uint16Array,
+  width: number,
+  height: number,
+  requested: number,
+) {
+  const limits = new Uint16Array(selection.length)
+  const visited = new Uint8Array(selection.length)
   const queue = new Int32Array(selection.length)
+  const requestedFixed = Math.round(requested * DIST_SCALE)
   for (let start = 0; start < selection.length; start++) {
-    if (!selection[start] || limits[start]) continue
+    if (!selection[start] || visited[start]) continue
     let head = 0
     let tail = 1
     let deepest = 0
     queue[0] = start
-    limits[start] = -1
+    visited[start] = 1
     while (head < tail) {
       const i = queue[head++]
-      deepest = Math.max(deepest, distances[i])
+      if (distances[i] > deepest) deepest = distances[i]
       const x = i % width
       const visit = (next: number) => {
-        if (!selection[next] || limits[next]) return
-        limits[next] = -1
+        if (!selection[next] || visited[next]) return
+        visited[next] = 1
         queue[tail++] = next
       }
       if (x > 0) visit(i - 1)
@@ -145,19 +191,36 @@ function featherLimits(selection: Uint8Array, distances: Float32Array, width: nu
       if (i >= width) visit(i - width)
       if (i + width < width * height) visit(i + width)
     }
-    const limit = Math.min(requested, Math.max(1, deepest / 2))
+    const limit = Math.min(requestedFixed, Math.max(DIST_SCALE, Math.round(deepest / 2)))
     for (let j = 0; j < tail; j++) limits[queue[j]] = limit
   }
   return limits
 }
 
-function contextColorOffset(source: Buffer, result: Buffer, outsideDistances: Float32Array) {
+function contextColorOffset(
+  source: Buffer,
+  sourceWidth: number,
+  cropLeft: number,
+  cropTop: number,
+  cropWidth: number,
+  resultCrop: Buffer,
+  outsideDistances: Uint16Array,
+) {
   const histograms = Array.from({ length: 3 }, () => new Uint32Array(511))
   let count = 0
+  const minDist = 4 * DIST_SCALE
+  const maxDist = 20 * DIST_SCALE
   for (let i = 0; i < outsideDistances.length; i++) {
+    const dist = outsideDistances[i]
+    if (dist < minDist || dist > maxDist) continue
+    const x = i % cropWidth
+    const y = (i - x) / cropWidth
+    const sourceOffset = ((cropTop + y) * sourceWidth + cropLeft + x) * 4
+    const resultOffset = i * 4
     // Stay clear of resampling across the mask and compare only unchanged context.
-    if (outsideDistances[i] < 4 || outsideDistances[i] > 20 || source[i * 4 + 3] < 250 || result[i * 4 + 3] < 250) continue
-    for (let c = 0; c < 3; c++) histograms[c][source[i * 4 + c] - result[i * 4 + c] + 255]++
+    if (source[sourceOffset + 3] < 250 || resultCrop[resultOffset + 3] < 250) continue
+    for (let c = 0; c < 3; c++)
+      histograms[c][source[sourceOffset + c] - resultCrop[resultOffset + c] + 255]++
     count++
   }
   if (count < 32) return [0, 0, 0]
@@ -176,7 +239,7 @@ function contextColorOffset(source: Buffer, result: Buffer, outsideDistances: Fl
 }
 
 function resampleFocusedResult(result: Buffer, focus: FocusedInpaint) {
-  const resultCrop = Buffer.alloc(focus.width * focus.height * 4)
+  const resultCrop = Buffer.allocUnsafe(focus.width * focus.height * 4)
   for (let y = 0; y < focus.height; y++) {
     for (let x = 0; x < focus.width; x++) {
       const index = y * focus.width + x
@@ -210,20 +273,24 @@ export async function prepareFocusedInpaint(
   blendMode: BlendMode = 'strict',
   featherPixels = DEFAULT_FEATHER_PIXELS,
 ): Promise<FocusedInpaint | null> {
-  const parsed = PNG.sync.read(mask)
-  if (parsed.width !== width || parsed.height !== height)
-    throw new Error('局部重绘遮罩尺寸与参考图不一致')
   let minX = width
   let minY = height
   let maxX = -1
   let maxY = -1
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (!selected(parsed.data, (y * width + x) * 4)) continue
-      minX = Math.min(minX, x)
-      minY = Math.min(minY, y)
-      maxX = Math.max(maxX, x)
-      maxY = Math.max(maxY, y)
+  const fullBits = new Uint8Array(width * height)
+  {
+    const parsed = PNG.sync.read(mask)
+    if (parsed.width !== width || parsed.height !== height)
+      throw new Error('局部重绘遮罩尺寸与参考图不一致')
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (!selected(parsed.data, (y * width + x) * 4)) continue
+        fullBits[y * width + x] = 1
+        minX = Math.min(minX, x)
+        minY = Math.min(minY, y)
+        maxX = Math.max(maxX, x)
+        maxY = Math.max(maxY, y)
+      }
     }
   }
   if (maxX < 0) throw new Error('局部重绘遮罩为空')
@@ -242,21 +309,29 @@ export async function prepareFocusedInpaint(
   const targetWidth = wholeImage ? width : FOCUSED_SIZE
   const targetHeight = wholeImage ? height : FOCUSED_SIZE
   const focusedImage = wholeImage ? original : await cropAndResizeImage(original, left, top, size, FOCUSED_SIZE)
-  const selection = cropSelection(parsed, left, top, cropWidth, cropHeight)
+  const selection = new Uint8Array(cropWidth * cropHeight)
+  for (let y = 0; y < cropHeight; y++) {
+    for (let x = 0; x < cropWidth; x++) {
+      selection[y * cropWidth + x] = fullBits[(top + y) * width + left + x]
+    }
+  }
   const support = blendMode === 'soft' ? softBlendMask(selection, cropWidth, cropHeight, radius) : selection
-  const focusedMask = new PNG({ width: targetWidth, height: targetHeight })
+  const focusedMaskRgba = Buffer.allocUnsafe(targetWidth * targetHeight * 4)
   for (let y = 0; y < targetHeight; y++) {
     const sourceY = Math.min(cropHeight - 1, Math.floor((y + 0.5) * cropHeight / targetHeight))
     for (let x = 0; x < targetWidth; x++) {
       const sourceX = Math.min(cropWidth - 1, Math.floor((x + 0.5) * cropWidth / targetWidth))
       const offset = (y * targetWidth + x) * 4
       const color = support[sourceY * cropWidth + sourceX] > 0 ? 255 : 0
-      focusedMask.data[offset] = color
-      focusedMask.data[offset + 1] = color
-      focusedMask.data[offset + 2] = color
-      focusedMask.data[offset + 3] = 255
+      focusedMaskRgba[offset] = color
+      focusedMaskRgba[offset + 1] = color
+      focusedMaskRgba[offset + 2] = color
+      focusedMaskRgba[offset + 3] = 255
     }
   }
+  const maskPng = await encodeRgbaToPng(focusedMaskRgba, targetWidth, targetHeight)
+  let cachedImageBase64: string | undefined
+  let cachedMaskBase64: string | undefined
   return {
     left,
     top,
@@ -264,8 +339,16 @@ export async function prepareFocusedInpaint(
     height: cropHeight,
     targetWidth,
     targetHeight,
-    image: focusedImage.toString('base64'),
-    mask: PNG.sync.write(focusedMask).toString('base64'),
+    imageBuffer: focusedImage,
+    maskBuffer: maskPng,
+    get image() {
+      cachedImageBase64 ??= focusedImage.toString('base64')
+      return cachedImageBase64
+    },
+    get mask() {
+      cachedMaskBase64 ??= maskPng.toString('base64')
+      return cachedMaskBase64
+    },
   }
 }
 
@@ -282,24 +365,23 @@ export async function compositeFocusedInpaint(
   blendMode: BlendMode = 'strict',
   edgeFeatherPixels?: number,
 ): Promise<Buffer> {
-  const parsedMask = PNG.sync.read(mask)
-  if (parsedMask.width !== width || parsedMask.height !== height)
-    throw new Error('局部重绘遮罩尺寸与参考图不一致')
+  // Parse & free the full-canvas mask PNG before allocating full-canvas RGBA buffers.
+  const selection = cropSelectionFromMaskBuffer(
+    mask,
+    width,
+    height,
+    focus.left,
+    focus.top,
+    focus.width,
+    focus.height,
+  )
   const source = await decodeImageRgba(original, width, height)
-  const result = await decodeImageRgba(generated, focus.targetWidth, focus.targetHeight)
-  const featherWidth = featherRadius(featherPixels)
-  const selection = cropSelection(parsedMask, focus.left, focus.top, focus.width, focus.height)
-  const sourceCrop = Buffer.alloc(selection.length * 4)
-  const resultCrop = resampleFocusedResult(result, focus)
-  const output = new PNG({ width, height })
-  source.copy(output.data)
-  for (let y = focus.top; y < focus.top + focus.height; y++) {
-    for (let x = focus.left; x < focus.left + focus.width; x++) {
-      const index = (y - focus.top) * focus.width + x - focus.left
-      const sourceOffset = (y * width + x) * 4
-      source.copy(sourceCrop, index * 4, sourceOffset, sourceOffset + 4)
-    }
+  let resultCrop: Buffer
+  {
+    const result = await decodeImageRgba(generated, focus.targetWidth, focus.targetHeight)
+    resultCrop = resampleFocusedResult(result, focus)
   }
+  const featherWidth = featherRadius(featherPixels)
   const weights = blendMode === 'soft'
     ? edgeFeatherPixels === undefined
       ? softBlendMask(selection, focus.width, focus.height, featherWidth)
@@ -310,8 +392,15 @@ export async function compositeFocusedInpaint(
   // Expanded generation pixels are not unchanged context and must not calibrate colour.
   const generatedSelection = weights ? Uint8Array.from(weights, (weight) => weight > 0 ? 1 : 0) : selection
   const correction = preserveTransparency ? [0, 0, 0] : contextColorOffset(
-    sourceCrop, resultCrop, maskDistances(generatedSelection, focus.width, focus.height, false),
+    source,
+    width,
+    focus.left,
+    focus.top,
+    focus.width,
+    resultCrop,
+    maskDistances(generatedSelection, focus.width, focus.height, false),
   )
+  // Blend directly into `source` in-place to save a duplicate full-canvas RGBA buffer.
   for (let y = focus.top; y < focus.top + focus.height; y++) {
     for (let x = focus.left; x < focus.left + focus.width; x++) {
       const index = (y - focus.top) * focus.width + x - focus.left
@@ -323,18 +412,18 @@ export async function compositeFocusedInpaint(
       const opacity = preserveTransparency ? feather : feather * resultCrop[resultOffset + 3] / 255
       for (let channel = 0; channel < 3; channel++) {
         const corrected = Math.max(0, Math.min(255, resultCrop[resultOffset + channel] + correction[channel]))
-        output.data[sourceOffset + channel] = Math.round(
+        source[sourceOffset + channel] = Math.round(
           source[sourceOffset + channel] * (1 - opacity) + corrected * opacity,
         )
       }
       if (preserveTransparency) {
-        output.data[sourceOffset + 3] = Math.round(
+        source[sourceOffset + 3] = Math.round(
           source[sourceOffset + 3] * (1 - feather) + resultCrop[resultOffset + 3] * feather,
         )
       }
     }
   }
-  return PNG.sync.write(output)
+  return encodeRgbaToPng(source, width, height)
 }
 
 /** Place the complete upstream result at its source-image crop, without masking or feathering it. */
@@ -346,15 +435,14 @@ export async function manualFocusedInpaintLayer(
 ): Promise<Buffer> {
   const generatedRgba = await decodeImageRgba(generated, focus.targetWidth, focus.targetHeight)
   const resultCrop = resampleFocusedResult(generatedRgba, focus)
-  const layer = new PNG({ width, height })
-  layer.data.fill(0)
+  const layer = Buffer.alloc(width * height * 4)
   for (let y = 0; y < focus.height; y++) {
     for (let x = 0; x < focus.width; x++) {
       const index = y * focus.width + x
       const from = index * 4
       const to = ((focus.top + y) * width + focus.left + x) * 4
-      resultCrop.copy(layer.data, to, from, from + 4)
+      resultCrop.copy(layer, to, from, from + 4)
     }
   }
-  return PNG.sync.write(layer)
+  return encodeRgbaToPng(layer, width, height)
 }

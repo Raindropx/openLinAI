@@ -1,5 +1,4 @@
 import { saveAs } from 'file-saver'
-import JSZip from 'jszip'
 import {
   getDownloadArchivePaths,
   getDownloadExtension as getExtension,
@@ -63,6 +62,7 @@ export async function* createFilesZipParts(
 ) {
   if (!(maxFiles >= 1) || !(maxBytes > 0))
     throw new Error('Invalid ZIP part limits')
+  const { default: JSZip } = await import('jszip')
   let zip = new JSZip()
   let count = 0
   let size = 0
@@ -137,6 +137,7 @@ export const createFilesZip = async (
   })) {
     return content
   }
+  const { default: JSZip } = await import('jszip')
   return new JSZip().generateAsync({ type: 'blob' })
 }
 

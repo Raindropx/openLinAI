@@ -1,5 +1,6 @@
 import type { GptImageEndpoint } from '../../../../server/common/config'
 import { GEMINI_BASE_URL, GEMINI_IMAGE_MODEL } from '../../../../shared/gemini'
+import { LAOZHANG_NANO_BANANA_3 } from '../../../../shared/laozhang'
 import {
   SPICY_API_BASE_URL,
   SPICY_QWEN_LORA_MODEL,
@@ -165,6 +166,23 @@ export const GPT_IMAGE_ENDPOINT_PRESETS: GptImageEndpointPreset[] = [
       return [
         t('支持生成、参考图编辑、透明背景及五档质量'),
         t('多图按单张请求生成；余额查询需要独立的系统 AccessToken'),
+      ]
+    },
+  },
+  {
+    id: 'laozhang-nano-banana-3',
+    label: '老张 Nano Banana 3',
+    name: '老张 Nano Banana 3',
+    baseURL: 'https://api.laozhang.ai/v1',
+    model: LAOZHANG_NANO_BANANA_3,
+    type: 'laozhang',
+    engine: 'laozhang-images',
+    balanceEnabled: false,
+    website: 'https://docs.laozhang.ai/api-capabilities/nano-banana-3-image',
+    get notes() {
+      return [
+        t('支持文生图、参考图编辑与 1K、2K、4K 分辨率'),
+        t('在生成表单中可开启透明背景或生成 GIF 动图'),
       ]
     },
   },

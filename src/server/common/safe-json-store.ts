@@ -2,6 +2,27 @@ import fs from 'fs-extra'
 import path from 'path'
 import { publishResource, type ResourceName } from './resource-events'
 
+const DEFAULT_RESOURCES: Record<string, ResourceName> = {
+  'tasks.json': 'tasks',
+  'task-folders.json': 'tasks',
+  'templates.json': 'templates',
+  'pending-images.json': 'pending-images',
+  'studio.json': 'studio',
+}
+
+function resolveResourceName(
+  filePath: string,
+  explicit?: ResourceName,
+): ResourceName | undefined {
+  if (explicit) return explicit
+  const base = path.basename(filePath)
+  if (DEFAULT_RESOURCES[base]) return DEFAULT_RESOURCES[base]
+  if (base === 'index.json' && path.basename(path.dirname(filePath)) === 'studio') {
+    return 'studio'
+  }
+  return undefined
+}
+
 /**
  * 安全的 JSON 文件存储，解决三个核心问题：
  *
@@ -15,6 +36,7 @@ import { publishResource, type ResourceName } from './resource-events'
 export class SafeJsonStore<T> {
   private filePath: string
   private corruptBackupDir: string
+  private resource?: ResourceName
   private writeQueue: Promise<void> = Promise.resolve()
   private cached?: { stamp: string; data: T }
   private epoch = 0
@@ -23,25 +45,40 @@ export class SafeJsonStore<T> {
   private changed(nextCache?: { stamp: string; data: T }) {
     this.epoch++
     this.cached = nextCache
-    const resources: Record<string, ResourceName> = {
-      'tasks.json': 'tasks', 'task-folders.json': 'tasks',
-      'templates.json': 'templates', 'pending-images.json': 'pending-images',
-      'studio.json': 'studio',
-    }
-    const resource = resources[path.basename(this.filePath)]
-    if (resource) publishResource(resource)
+    if (this.resource) publishResource(this.resource)
   }
 
-  constructor(filePath: string, corruptBackupDir?: string) {
+  constructor(
+    filePath: string,
+    corruptBackupDir?: string,
+    resourceName?: ResourceName,
+  ) {
     this.filePath = filePath
     this.corruptBackupDir =
       corruptBackupDir || path.join(path.dirname(filePath), '.corrupt-backups')
+    this.resource = resolveResourceName(filePath, resourceName)
+  }
+
+  /**
+   * 同步预热缓存（供启动期已完成同步读取校验的 Manager 复用解析结果，避免重复读盘）。
+   */
+  seedCacheSync(data: T): void {
+    try {
+      const stat = fs.statSync(this.filePath)
+      this.cached = {
+        stamp: `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`,
+        data,
+      }
+    } catch {
+      // 忽略异常，后续按常规读取
+    }
   }
 
   /**
    * 读取数据。
    * - 文件不存在 → 返回 null
-   * - 文件存在但解析失败 → 备份损坏文件后返回 null
+   * - 文件存在但 JSON 解析失败 → 备份损坏文件后返回 null
+   * - 其他系统 I/O 错误（如 EMFILE / EIO / EBUSY）→ 原样抛出，避免误判为文件损坏
    */
   async read(shared = false): Promise<T | null> {
     const epoch = this.epoch
@@ -52,7 +89,9 @@ export class SafeJsonStore<T> {
       const value = await reading.promise
       if (epoch !== this.epoch) return this.read(shared)
       return value === null || shared ? value : structuredClone(value)
-    } finally { if (this.reading === reading) this.reading = undefined }
+    } finally {
+      if (this.reading === reading) this.reading = undefined
+    }
   }
 
   private async readSnapshot(epoch: number): Promise<T | null> {
@@ -65,12 +104,15 @@ export class SafeJsonStore<T> {
       if (epoch === this.epoch) this.cached = { stamp, data: parsed }
       return parsed
     } catch (error: any) {
-      if (error.code === 'ENOENT') {
+      if (error?.code === 'ENOENT') {
         return null
       }
-      // 文件存在但解析失败 → 备份损坏文件
-      await this.backupCorruptFile()
-      return null
+      if (error instanceof SyntaxError) {
+        // 文件存在但 JSON 损坏 → 备份损坏文件并返回 null
+        await this.backupCorruptFile()
+        return null
+      }
+      throw error
     }
   }
 
@@ -85,7 +127,15 @@ export class SafeJsonStore<T> {
         const tmp = this.filePath + '.tmp'
         await fs.writeFile(tmp, JSON.stringify(data), 'utf-8')
         await fs.rename(tmp, this.filePath)
-        this.changed()
+        let nextCache: { stamp: string; data: T } | undefined
+        const stat = await fs.stat(this.filePath).catch(() => null)
+        if (stat) {
+          nextCache = {
+            stamp: `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`,
+            data: structuredClone(data),
+          }
+        }
+        this.changed(nextCache)
       })
       .catch((e) => {
         // 捕获错误以保持队列健康，但记录下来重新抛给调用方
@@ -97,7 +147,8 @@ export class SafeJsonStore<T> {
 
   /**
    * 读取 → 修改 → 写回，整个操作串行化。
-   * 若文件不存在或损坏，以空数组作为默认值（适用于数组类存储）。
+   * 若文件不存在，以空数组作为默认值（适用于数组类存储）；
+   * 若文件存在但已损坏，拒绝用空数组静默覆盖。
    * 返回修改后的数据，避免调用方重复读取。
    */
   async mutate(
@@ -110,6 +161,11 @@ export class SafeJsonStore<T> {
     this.writeQueue = this.writeQueue
       .then(async () => {
         const raw = await this.read(copyOnWrite)
+        if (raw === null && (await fs.pathExists(this.filePath))) {
+          throw new Error(
+            `存储文件无法解析，已保留备份并拒绝覆盖: ${path.basename(this.filePath)}`,
+          )
+        }
         const current: T = raw === null ? ([] as unknown as T) : raw
         result = mutator(current)
         if (copyOnWrite && raw !== null && result === raw) {

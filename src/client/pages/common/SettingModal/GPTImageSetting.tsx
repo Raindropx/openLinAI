@@ -1092,7 +1092,7 @@ export const GPTImageSetting = forwardRef<GPTImageSettingRef>((_props, ref) => {
                 {laoZhangFamily === 'gemini' && (
                   <div className="text-xs text-slate-500">
                     {t(
-                      'Nano Banana 2 / Pro 支持 1K、2K、4K；Lite / Standard 仅支持 1K。2:1、1:2、9:21 映射为邻近支持比例。',
+                      'Nano Banana 3 / 2 / Pro 支持 1K、2K、4K；Lite / Standard 仅支持 1K。2:1、1:2、9:21 映射为邻近支持比例。',
                     )}
                   </div>
                 )}

@@ -92,6 +92,7 @@ export class TaskManager extends EventEmitter {
     }
     if (!fs.existsSync(this.tasksDbPath)) {
       fs.writeFileSync(this.tasksDbPath, JSON.stringify([]), 'utf-8')
+      this.store.seedCacheSync([])
       return
     }
 
@@ -111,13 +112,17 @@ export class TaskManager extends EventEmitter {
         }
       }
       if (changed) {
-        fs.writeFileSync(this.tasksDbPath, JSON.stringify(tasks), 'utf-8')
+        const tmp = `${this.tasksDbPath}.init.tmp`
+        fs.writeFileSync(tmp, JSON.stringify(tasks), 'utf-8')
+        fs.renameSync(tmp, this.tasksDbPath)
       }
+      this.store.seedCacheSync(tasks)
     } catch (error) {
       // tasks.json 损坏：备份后重建空文件，避免服务卡死
       this.logger.error('tasks.json 解析失败，正在备份并重建:', error)
       this.store.backupCorruptFileSync()
       fs.writeFileSync(this.tasksDbPath, JSON.stringify([]), 'utf-8')
+      this.store.seedCacheSync([])
     }
   }
 
@@ -249,8 +254,10 @@ export class TaskManager extends EventEmitter {
     if (!task.video || task.mediaType !== 'video') throw new Error('无效的视频任务')
     await withImageLifecycle(async () => {
       await assertInputImagesExist(task.rawTemplate.images)
+      const root = task.rawTemplate.images.length
+        ? await fs.realpath(path.join(this.dataDir, 'images', 'input'))
+        : ''
       for (const url of task.rawTemplate.images) {
-        const root = await fs.realpath(path.join(this.dataDir, 'images', 'input'))
         const file = path.join(root, url.split('/').pop()!)
         const resolved = await fs.realpath(file)
         if (path.dirname(resolved) !== root || (await fs.lstat(file)).isSymbolicLink()) throw new Error('参考图路径无效')

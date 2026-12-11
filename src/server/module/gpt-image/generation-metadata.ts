@@ -1,4 +1,4 @@
-import { inflateSync } from 'zlib'
+import zlib, { inflateSync } from 'zlib'
 import packageJson from '../../../../package.json'
 import type { GptImageOptions } from '../../../shared/gpt-image-options'
 import type { NovelAIGenerationSnapshot } from '../../../shared/studio-generation'
@@ -191,7 +191,13 @@ function createExifTiff(
 
 let crcTable: Uint32Array | undefined
 
-function crc32(buffer: Buffer): number {
+function crc32(buffer: Buffer, initial?: number): number {
+  const nativeCrc32 = (
+    zlib as typeof zlib & { crc32?: (data: Buffer, value?: number) => number }
+  ).crc32
+  if (typeof nativeCrc32 === 'function') {
+    return nativeCrc32(buffer, initial) >>> 0
+  }
   if (!crcTable) {
     crcTable = new Uint32Array(256)
     for (let n = 0; n < 256; n += 1) {
@@ -203,7 +209,7 @@ function crc32(buffer: Buffer): number {
     }
   }
 
-  let crc = 0xffffffff
+  let crc = initial === undefined ? 0xffffffff : (initial ^ 0xffffffff) >>> 0
   for (const byte of buffer) {
     crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8)
   }
@@ -212,12 +218,12 @@ function crc32(buffer: Buffer): number {
 
 function createPngChunk(type: string, data: Buffer): Buffer {
   const typeBuffer = Buffer.from(type, 'ascii')
-  const result = Buffer.alloc(12 + data.length)
+  const result = Buffer.allocUnsafe(12 + data.length)
   result.writeUInt32BE(data.length, 0)
   typeBuffer.copy(result, 4)
   data.copy(result, 8)
   result.writeUInt32BE(
-    crc32(Buffer.concat([typeBuffer, data])),
+    crc32(data, crc32(typeBuffer)),
     8 + data.length,
   )
   return result
@@ -232,12 +238,12 @@ function createPngInternationalText(keyword: string, text: string): Buffer {
   return createPngChunk('iTXt', data)
 }
 
-/** Preserve provider metadata and pixels; replace only our workspace provenance. */
-export function embedPngTextMetadata(
+/** Return zero-copy chunk views so callers writing directly to disk avoid duplicating large PNG buffers. */
+export function buildPngTextMetadataChunks(
   buffer: Buffer,
   keyword: string,
   text: string,
-): Buffer {
+): Buffer[] {
   if (!buffer.subarray(0, 8).equals(PNG_SIGNATURE))
     throw new Error('无效的 PNG 文件')
   const chunks: Buffer[] = [buffer.subarray(0, 8)]
@@ -252,7 +258,7 @@ export function embedPngTextMetadata(
         createPngInternationalText(keyword, text),
         buffer.subarray(offset),
       )
-      return Buffer.concat(chunks)
+      return chunks
     }
     if (
       readPngTextKeyword(type, buffer.subarray(offset + 8, end - 4)) !== keyword
@@ -261,6 +267,15 @@ export function embedPngTextMetadata(
     offset = end
   }
   throw new Error('PNG 文件缺少结束标记')
+}
+
+/** Preserve provider metadata and pixels; replace only our workspace provenance. */
+export function embedPngTextMetadata(
+  buffer: Buffer,
+  keyword: string,
+  text: string,
+): Buffer {
+  return Buffer.concat(buildPngTextMetadataChunks(buffer, keyword, text))
 }
 
 export function readPngGenerationText(buffer: Buffer): Record<string, string> {

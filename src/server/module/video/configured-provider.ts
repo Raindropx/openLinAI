@@ -73,10 +73,14 @@ export async function readVideoInputImage(raw: string) {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime))
     throw new Error('视频参考图格式不受支持')
   const bytes = await fs.readFile(file)
+  let cachedDataURL: string | undefined
   return {
     mime,
     bytes,
-    dataURL: `data:${mime};base64,${bytes.toString('base64')}`,
+    get dataURL() {
+      cachedDataURL ??= `data:${mime};base64,${bytes.toString('base64')}`
+      return cachedDataURL
+    },
   }
 }
 
@@ -289,7 +293,7 @@ export function buildVideoBody(
           },
           ...images.map((url) => ({
             type: 'image',
-            data: url.split(',')[1],
+            data: url.slice(url.indexOf(',') + 1),
             mime_type: url.slice(5, url.indexOf(';')),
           })),
         ],

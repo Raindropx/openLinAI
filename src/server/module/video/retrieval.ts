@@ -56,6 +56,7 @@ export async function retrieveVideoPart(options: {
   let notice: string | undefined
   let pendingWrite = Promise.resolve()
   let lastSave = Date.now()
+  let lastSavedBytes = 0
   let completed = false
 
   async function discard() {
@@ -95,6 +96,7 @@ export async function retrieveVideoPart(options: {
       await save({ bytes, total, checkpoint, mimeType, notice })
     }
     lastSave = Date.now()
+    lastSavedBytes = bytes
   }
 
   try {
@@ -233,7 +235,13 @@ export async function retrieveVideoPart(options: {
           if (head.length < 16)
             head = Buffer.concat([head, chunk.subarray(0, 16 - head.length)])
           bytes += chunk.length
-          if (Date.now() - lastSave >= 5000) await persist()
+          const elapsed = Date.now() - lastSave
+          if (
+            (elapsed >= 15000 && bytes - lastSavedBytes >= 4 * 1024 * 1024) ||
+            elapsed >= 30000
+          ) {
+            await persist()
+          }
         })()
         pendingWrite.then(
           () => callback(),

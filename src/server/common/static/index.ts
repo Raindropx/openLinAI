@@ -37,12 +37,24 @@ export class ImageUploadTooLargeError extends Error {
 }
 
 export type ImageDirectoryType = 'generated' | 'input'
+export type CustomThumbnailCategory = 'studio' | 'character-card'
 
 interface ServeImageOptions {
   type: ImageDirectoryType
   filename: string
   thumb?: boolean
   headOnly?: boolean
+  ifNoneMatch?: string | null
+  signal?: AbortSignal
+}
+
+export interface StreamStaticFileOptions {
+  contentType: string
+  cacheControl: string
+  contentDisposition?: string
+  headOnly?: boolean
+  ifNoneMatch?: string | null
+  extraHeaders?: Record<string, string>
 }
 
 interface ListedImageInfo {
@@ -64,11 +76,14 @@ function getImageDirectory(type: ImageDirectoryType) {
   return type === 'generated' ? GENERATED_IMAGES_DIR : INPUT_IMAGES_DIR
 }
 
-function getThumbnailPath(type: ImageDirectoryType, filename: string) {
+function getThumbnailPath(
+  category: ImageDirectoryType | CustomThumbnailCategory,
+  stemOrFilename: string,
+) {
   return path.join(
     THUMB_IMAGES_DIR,
-    type,
-    `${path.parse(filename).name}${getImageOutputExtension()}`,
+    category,
+    `${path.parse(stemOrFilename).name}${getImageOutputExtension()}`,
   )
 }
 
@@ -92,7 +107,12 @@ function getImageMimeType(filename: string) {
   return `image/${ext}`
 }
 
-const thumbnailJobs = new Map<string, Promise<boolean>>()
+interface PendingThumbnailJob {
+  promise: Promise<boolean>
+  attach: (signal?: AbortSignal) => boolean
+}
+
+const thumbnailJobs = new Map<string, PendingThumbnailJob>()
 const thumbnailLocks = new Map<string, Promise<unknown>>()
 
 // Both backends use the same source stem. Serialize generation, deletion and
@@ -115,23 +135,59 @@ async function withThumbnailLock<T>(
 async function ensureThumbnail(
   sourcePath: string,
   thumbPath: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  const pending = thumbnailJobs.get(thumbPath)
-  if (pending) return pending
+  if (signal?.aborted) return false
+  const existing = thumbnailJobs.get(thumbPath)
+  if (existing) {
+    if (existing.attach(signal)) return existing.promise
+    await existing.promise.catch(() => {})
+    return ensureThumbnail(sourcePath, thumbPath, signal)
+  }
   const key = path.join(path.dirname(thumbPath), path.parse(thumbPath).name)
   if (!thumbnailLocks.has(key) && (await fs.pathExists(thumbPath))) {
     return true
   }
-  const job = withThumbnailLock(thumbPath, async () => {
+
+  const controller = new AbortController()
+  let unabortable = false
+  const viewers = new Set<AbortSignal>()
+  const cleanupListeners: Array<() => void> = []
+
+  const attach = (viewerSignal?: AbortSignal): boolean => {
+    if (controller.signal.aborted) return false
+    if (!viewerSignal) {
+      unabortable = true
+      return true
+    }
+    if (viewerSignal.aborted) return false
+    viewers.add(viewerSignal)
+    const onAbort = () => {
+      viewers.delete(viewerSignal)
+      if (!unabortable && viewers.size === 0) {
+        controller.abort()
+      }
+    }
+    viewerSignal.addEventListener('abort', onAbort, { once: true })
+    cleanupListeners.push(() => viewerSignal.removeEventListener('abort', onAbort))
+    return true
+  }
+
+  attach(signal)
+
+  const promise = withThumbnailLock(thumbPath, async () => {
+    if (controller.signal.aborted) return false
     if (!(await fs.pathExists(sourcePath))) return false
     if (await fs.pathExists(thumbPath)) return true
-    return writeThumbnail(sourcePath, thumbPath)
+    return writeThumbnail(sourcePath, thumbPath, controller.signal)
   })
-  thumbnailJobs.set(thumbPath, job)
+  const entry: PendingThumbnailJob = { promise, attach }
+  thumbnailJobs.set(thumbPath, entry)
   try {
-    return await job
+    return await promise
   } finally {
-    thumbnailJobs.delete(thumbPath)
+    for (const cleanup of cleanupListeners) cleanup()
+    if (thumbnailJobs.get(thumbPath) === entry) thumbnailJobs.delete(thumbPath)
   }
 }
 
@@ -139,12 +195,14 @@ async function ensureThumbnail(
 async function writeThumbnail(
   sourcePath: string,
   thumbPath: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  if (signal?.aborted) return false
   await fs.ensureDir(path.dirname(thumbPath))
   // Publish only complete files; another request must never read a partial JPEG.
   const temporary = `${thumbPath}.${crypto.randomUUID()}${getImageOutputExtension()}`
   try {
-    await generateThumbnailFile(sourcePath, temporary)
+    await generateThumbnailFile(sourcePath, temporary, signal)
     if (!(await fs.pathExists(temporary)) || !(await fs.pathExists(sourcePath)))
       return false
     await fs.rename(temporary, thumbPath)
@@ -153,6 +211,104 @@ async function writeThumbnail(
     return false
   } finally {
     await fs.remove(temporary).catch(() => {})
+  }
+}
+
+/** Generate/reuse a cached thumbnail for Studio shelf items or Character Cards. */
+export async function ensureCustomThumbnail(
+  sourcePath: string,
+  category: CustomThumbnailCategory,
+  stem: string,
+  signal?: AbortSignal,
+): Promise<{ filePath: string; contentType: string } | null> {
+  if (/\.(?:gif|svg|psd)$/i.test(sourcePath)) return null
+  const thumbPath = getThumbnailPath(category, stem)
+  if (await ensureThumbnail(sourcePath, thumbPath, signal)) {
+    return { filePath: thumbPath, contentType: getImageOutputMimeType() }
+  }
+  return null
+}
+
+/** Remove cached thumbnails (.jpg and .webp) for a Studio item or Character Card. */
+export async function deleteCustomThumbnails(
+  category: CustomThumbnailCategory,
+  stem: string,
+) {
+  const thumbPath = getThumbnailPath(category, stem)
+  await withThumbnailLock(thumbPath, async () => {
+    for (const extension of ['.jpg', '.webp']) {
+      await unlinkIfPresent(
+        path.join(
+          path.dirname(thumbPath),
+          `${path.parse(thumbPath).name}${extension}`,
+        ),
+      )
+    }
+  })
+}
+
+export function matchesIfNoneMatch(
+  ifNoneMatch: string | null | undefined,
+  etag: string,
+): boolean {
+  if (!ifNoneMatch) return false
+  const bare = etag.replace(/^W\//, '')
+  return ifNoneMatch.split(',').some((raw) => {
+    const candidate = raw.trim()
+    return candidate === '*' || candidate.replace(/^W\//, '') === bare
+  })
+}
+
+export async function streamStaticFile(
+  filePath: string,
+  options: StreamStaticFileOptions,
+): Promise<Response | null> {
+  const file = await open(filePath, 'r').catch((error) => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (!file) return null
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile()) {
+      await file.close()
+      return null
+    }
+    const etag = `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`
+    const baseHeaders: Record<string, string> = {
+      'Cache-Control': options.cacheControl,
+      ETag: etag,
+      ...(options.contentDisposition
+        ? { 'Content-Disposition': options.contentDisposition }
+        : {}),
+      ...options.extraHeaders,
+    }
+    if (matchesIfNoneMatch(options.ifNoneMatch, etag)) {
+      await file.close()
+      return new Response(null, { status: 304, headers: baseHeaders })
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': options.contentType,
+      'Content-Length': String(stat.size),
+      ...baseHeaders,
+    }
+    if (options.headOnly) {
+      await file.close()
+      return new Response(null, { headers })
+    }
+    const stream = file.createReadStream({ highWaterMark: 64 * 1024 })
+    return new Response(
+      Readable.toWeb(stream, {
+        strategy: {
+          highWaterMark: 64 * 1024,
+          size: (chunk: Uint8Array) => chunk.byteLength,
+        },
+      }) as ReadableStream<Uint8Array>,
+      { headers },
+    )
+  } catch (error) {
+    await file.close().catch(() => {})
+    throw error
   }
 }
 
@@ -291,64 +447,42 @@ export async function uploadInputImage(
 export async function serveImage(
   options: ServeImageOptions,
 ): Promise<Response | null> {
-  const { filename, thumb = false, type, headOnly = false } = options
+  const {
+    filename,
+    thumb = false,
+    type,
+    headOnly = false,
+    ifNoneMatch,
+    signal,
+  } = options
   const sourcePath = imageSourcePath(type, filename)
-
-  if (!sourcePath || !(await fs.pathExists(sourcePath))) {
-    return null
-  }
+  if (!sourcePath) return null
 
   let filePath = sourcePath
   let contentType = getImageMimeType(filename)
-  if (thumb && !/\.gif$/i.test(filename)) {
+  if (thumb && !/\.(?:gif|svg)$/i.test(filename)) {
+    if (!(await fs.pathExists(sourcePath))) return null
     const thumbPath = getThumbnailPath(type, filename)
-    if (await ensureThumbnail(sourcePath, thumbPath)) {
+    if (await ensureThumbnail(sourcePath, thumbPath, signal)) {
       filePath = thumbPath
       contentType = getImageOutputMimeType()
     }
   }
 
-  const file = await open(filePath, 'r').catch((error) => {
-    if (error.code === 'ENOENT') return null
-    throw error
-  })
-  if (!file) return null
-  try {
-    const stat = await file.stat()
-    if (!stat.isFile()) {
-      await file.close()
-      return null
-    }
-    const headers = {
-      'Content-Type': contentType,
-      'Content-Length': String(stat.size),
-      'Cache-Control': 'public, max-age=86400, immutable',
-      ...(contentType === 'image/svg+xml'
+  return streamStaticFile(filePath, {
+    contentType,
+    cacheControl: 'public, max-age=86400, immutable',
+    headOnly,
+    ifNoneMatch,
+    extraHeaders:
+      contentType === 'image/svg+xml'
         ? {
             'Content-Security-Policy':
               "sandbox; default-src 'none'; style-src 'unsafe-inline'",
             'X-Content-Type-Options': 'nosniff',
           }
-        : {}),
-    }
-    if (headOnly) {
-      await file.close()
-      return new Response(null, { headers })
-    }
-    const stream = file.createReadStream({ highWaterMark: 64 * 1024 })
-    return new Response(
-      Readable.toWeb(stream, {
-        strategy: {
-          highWaterMark: 64 * 1024,
-          size: (chunk: Uint8Array) => chunk.byteLength,
-        },
-      }) as ReadableStream<Uint8Array>,
-      { headers },
-    )
-  } catch (error) {
-    await file.close().catch(() => {})
-    throw error
-  }
+        : undefined,
+  })
 }
 
 export function openImageDirectory(type: ImageDirectoryType) {
@@ -387,7 +521,7 @@ export async function getReferencedImageFilenames(type: ImageDirectoryType) {
     templateManager.getTemplates(true),
     taskManager.getTasks(true),
     studioManager.list(true),
-    getPendingImages(),
+    getPendingImages(true),
   ])
   // Task snapshots and shelf provenance remain references even without a saved template.
   visitBackupImageUrls([templates, tasks, studio], (url) => {
@@ -406,7 +540,7 @@ export async function getGalleryReferences() {
   const { studioManager } = await import('../studio-manager')
   const { getPendingImages } = await import('../pending-images')
   const [templates, tasks, studio, pending] = await Promise.all([
-    templateManager.getTemplates(true), taskManager.getTasks(true), studioManager.list(true), getPendingImages(),
+    templateManager.getTemplates(true), taskManager.getTasks(true), studioManager.list(true), getPendingImages(true),
   ])
   const collect = (value: unknown) => {
     const urls = new Set<string>()
@@ -428,7 +562,12 @@ export async function deleteImageFile(
   if (!filePath) throw new Error('Invalid image filename')
   const thumbPath = getThumbnailPath(type, filename)
   imageInfoCache.delete(`${type}/${filename}`)
-  directoryFileCaches.delete(type)
+  const cachedDir = directoryFileCaches.get(type)
+  if (cachedDir) {
+    cachedDir.mtimeByFile.delete(filename)
+    cachedDir.dirMtimeMs = -1
+    cachedDir.revision = -1
+  }
   await withThumbnailLock(thumbPath, async () => {
     await unlinkIfPresent(filePath)
     // Include old caches left by switching between Sharp and FFmpeg.
@@ -463,52 +602,77 @@ export function cleanupThumbnailCache(): Promise<{ removed: number }> {
   return thumbnailSweep
 }
 
+async function sweepThumbnailCategory(
+  category: ImageDirectoryType | CustomThumbnailCategory,
+  sourceDir: string,
+  requireSourceDir: boolean,
+) {
+  let removed = 0
+  const thumbDir = path.join(THUMB_IMAGES_DIR, category)
+  if (!(await fs.pathExists(thumbDir))) return 0
+  let sourceDirectoryMtime: number
+  try {
+    sourceDirectoryMtime = (await fs.stat(sourceDir)).mtimeMs
+  } catch (error: any) {
+    if (!requireSourceDir && error?.code === 'ENOENT') return 0
+    throw error
+  }
+  const sources = await fs.readdir(sourceDir)
+  const sourceStems = new Set(sources.map((name) => path.parse(name).name))
+  const entries = await fs.readdir(thumbDir, { withFileTypes: true })
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const temporary = TEMP_THUMBNAIL_PATTERN.exec(entry.name)
+    if (!temporary && !/\.(jpg|webp)$/i.test(entry.name)) continue
+    const cacheName = temporary?.[1] ?? entry.name
+    const stem = path.parse(cacheName).name
+    if (!temporary && sourceStems.has(stem)) continue
+    const cachePath = path.join(thumbDir, cacheName)
+    const key = path.join(thumbDir, stem)
+    // Do not wait for or disturb an active/queued image operation.
+    if (thumbnailLocks.has(key) || thumbnailJobs.has(cachePath)) continue
+    await withThumbnailLock(cachePath, async () => {
+      const target = path.join(thumbDir, entry.name)
+      const stat = await fs.lstat(target).catch((error) => {
+        if (error.code === 'ENOENT') return null
+        throw error
+      })
+      if (!stat?.isFile()) return
+      if (temporary && Date.now() - stat.mtimeMs < TEMP_THUMBNAIL_MAX_AGE)
+        return
+      // A source may have been restored since the directory snapshot. Refresh
+      // only when its directory changes, not once for every orphan thumbnail.
+      const currentSourceStat = await fs.stat(sourceDir)
+      if (currentSourceStat.mtimeMs !== sourceDirectoryMtime) {
+        sourceStems.clear()
+        for (const name of await fs.readdir(sourceDir))
+          sourceStems.add(path.parse(name).name)
+        sourceDirectoryMtime = currentSourceStat.mtimeMs
+      }
+      if (!temporary && sourceStems.has(stem)) return
+      await unlinkIfPresent(target)
+      removed++
+    })
+  }
+  return removed
+}
+
 async function sweepThumbnailCache() {
   let removed = 0
   for (const type of ['generated', 'input'] as const) {
-    const sourceDir = getImageDirectory(type)
-    // Fail closed if the source directory is unavailable (e.g. disconnected disk).
-    let sourceDirectoryMtime = (await fs.stat(sourceDir)).mtimeMs
-    const sources = await fs.readdir(sourceDir)
-    const sourceStems = new Set(sources.map((name) => path.parse(name).name))
-    const thumbDir = path.join(THUMB_IMAGES_DIR, type)
-    if (!(await fs.pathExists(thumbDir))) continue
-    const entries = await fs.readdir(thumbDir, { withFileTypes: true })
-    for (const entry of entries) {
-      if (!entry.isFile()) continue
-      const temporary = TEMP_THUMBNAIL_PATTERN.exec(entry.name)
-      if (!temporary && !/\.(jpg|webp)$/i.test(entry.name)) continue
-      const cacheName = temporary?.[1] ?? entry.name
-      const stem = path.parse(cacheName).name
-      if (!temporary && sourceStems.has(stem)) continue
-      const cachePath = path.join(thumbDir, cacheName)
-      const key = path.join(thumbDir, stem)
-      // Do not wait for or disturb an active/queued image operation.
-      if (thumbnailLocks.has(key) || thumbnailJobs.has(cachePath)) continue
-      await withThumbnailLock(cachePath, async () => {
-        const target = path.join(thumbDir, entry.name)
-        const stat = await fs.lstat(target).catch((error) => {
-          if (error.code === 'ENOENT') return null
-          throw error
-        })
-        if (!stat?.isFile()) return
-        if (temporary && Date.now() - stat.mtimeMs < TEMP_THUMBNAIL_MAX_AGE)
-          return
-        // A source may have been restored since the directory snapshot. Refresh
-        // only when its directory changes, not once for every orphan thumbnail.
-        const currentSourceStat = await fs.stat(sourceDir)
-        if (currentSourceStat.mtimeMs !== sourceDirectoryMtime) {
-          sourceStems.clear()
-          for (const name of await fs.readdir(sourceDir))
-            sourceStems.add(path.parse(name).name)
-          sourceDirectoryMtime = currentSourceStat.mtimeMs
-        }
-        if (!temporary && sourceStems.has(stem)) return
-        await unlinkIfPresent(target)
-        removed++
-      })
-    }
+    // Fail closed if the primary source directory is unavailable (e.g. disconnected disk).
+    removed += await sweepThumbnailCategory(type, getImageDirectory(type), true)
   }
+  removed += await sweepThumbnailCategory(
+    'studio',
+    path.join(getDataDir(), 'studio', 'files'),
+    false,
+  )
+  removed += await sweepThumbnailCategory(
+    'character-card',
+    path.join(getDataDir(), 'character-cards'),
+    false,
+  )
   return { removed }
 }
 
@@ -557,23 +721,52 @@ export function startThumbnailCacheRebuild(): ThumbnailCacheStatus {
 }
 
 async function rebuildThumbnailCache(job: ThumbnailCacheStatus) {
-  const plans: { type: ImageDirectoryType; filename: string }[] = []
-  // Read both source directories before deleting any cache. An unavailable disk
+  const plans: {
+    category: ImageDirectoryType | CustomThumbnailCategory
+    source: string
+    filename: string
+  }[] = []
+  // Read primary source directories before deleting any cache. An unavailable disk
   // is an error, never an empty library. Do not follow symlinks or recurse.
   for (const type of ['generated', 'input'] as const) {
-    for (const file of await fs.readdir(getImageDirectory(type), {
-      withFileTypes: true,
-    })) {
+    const dir = getImageDirectory(type)
+    for (const file of await fs.readdir(dir, { withFileTypes: true })) {
       if (
         file.isFile() &&
-        /\.(png|jpe?g|webp|gif|avif|tiff?|bmp|svg)$/i.test(file.name)
+        /\.(png|jpe?g|webp|avif|tiff?|bmp)$/i.test(file.name)
       )
-        plans.push({ type, filename: file.name })
+        plans.push({
+          category: type,
+          source: path.join(dir, file.name),
+          filename: file.name,
+        })
+    }
+  }
+  for (const [category, dir] of [
+    ['studio', path.join(getDataDir(), 'studio', 'files')],
+    ['character-card', path.join(getDataDir(), 'character-cards')],
+  ] as const) {
+    if (!(await fs.pathExists(dir))) continue
+    for (const file of await fs.readdir(dir, { withFileTypes: true })) {
+      if (
+        file.isFile() &&
+        /\.(png|jpe?g|webp|avif|tiff?|bmp)$/i.test(file.name)
+      )
+        plans.push({
+          category,
+          source: path.join(dir, file.name),
+          filename: file.name,
+        })
     }
   }
   job.total = plans.length
-  for (const type of ['generated', 'input'] as const) {
-    const directory = path.join(THUMB_IMAGES_DIR, type)
+  for (const category of [
+    'generated',
+    'input',
+    'studio',
+    'character-card',
+  ] as const) {
+    const directory = path.join(THUMB_IMAGES_DIR, category)
     if (!(await fs.pathExists(directory))) continue
     for (const file of await fs.readdir(directory, { withFileTypes: true })) {
       if (!file.isFile() || !/\.(jpg|webp)$/i.test(file.name)) continue
@@ -597,9 +790,8 @@ async function rebuildThumbnailCache(job: ThumbnailCacheStatus) {
   job.phase = 'rebuilding'
   // Process one source at a time on both backends. No image buffers accumulate
   // in a job queue, and existing FFmpeg concurrency limits still apply.
-  for (const { type, filename } of plans) {
-    const source = imageSourcePath(type, filename)!
-    const thumbnail = getThumbnailPath(type, filename)
+  for (const { category, source, filename } of plans) {
+    const thumbnail = getThumbnailPath(category, filename)
     await withThumbnailLock(thumbnail, async () => {
       if (!(await fs.pathExists(source))) {
         job.skipped++
@@ -692,6 +884,11 @@ interface DirectoryFileCache {
   list: ListedImageInfo[]
 }
 const directoryFileCaches = new Map<ImageDirectoryType, DirectoryFileCache>()
+const directoryScanInflight = new Map<
+  ImageDirectoryType,
+  Promise<ListedImageInfo[]>
+>()
+const DIRECTORY_STAT_CONCURRENCY = 16
 
 async function getFilesInfo(
   dir: string,
@@ -716,56 +913,84 @@ async function getFilesInfo(
     return cached.list
   }
 
-  const entries = await fs.readdir(dir, { withFileTypes: true })
-  const prevMtimeByFile = cached?.mtimeByFile
-  const nextMtimeByFile = new Map<string, number>()
-  const info: ListedImageInfo[] = []
+  const inflight = directoryScanInflight.get(type)
+  if (inflight) return inflight
 
-  for (const entry of entries) {
-    let createdAt: number | undefined
-    if (entry.isFile()) {
-      createdAt = prevMtimeByFile?.get(entry.name)
-      if (createdAt === undefined) {
-        const stat = await fs.stat(path.join(dir, entry.name)).catch(() => null)
-        if (!stat?.isFile()) continue
-        createdAt = stat.mtimeMs
+  const scanPromise = (async () => {
+    const entries = await fs.readdir(dir, { withFileTypes: true })
+    const prevMtimeByFile = directoryFileCaches.get(type)?.mtimeByFile
+    const nextMtimeByFile = new Map<string, number>()
+    const info: ListedImageInfo[] = []
+    const pendingStats: Array<{ name: string }> = []
+
+    for (const entry of entries) {
+      if (entry.isFile()) {
+        const knownMtime = prevMtimeByFile?.get(entry.name)
+        if (knownMtime !== undefined) {
+          nextMtimeByFile.set(entry.name, knownMtime)
+          info.push({
+            url: `${apiPath}/${entry.name}`,
+            type,
+            createdAt: knownMtime,
+          })
+        } else {
+          pendingStats.push({ name: entry.name })
+        }
+      } else if (entry.isSymbolicLink()) {
+        pendingStats.push({ name: entry.name })
       }
-    } else if (entry.isSymbolicLink()) {
-      const stat = await fs.stat(path.join(dir, entry.name)).catch(() => null)
-      if (!stat?.isFile()) continue
-      createdAt = stat.mtimeMs
-    } else {
-      continue
     }
 
-    nextMtimeByFile.set(entry.name, createdAt)
-    info.push({
-      url: `${apiPath}/${entry.name}`,
-      type,
-      createdAt,
-    })
-  }
+    for (
+      let offset = 0;
+      offset < pendingStats.length;
+      offset += DIRECTORY_STAT_CONCURRENCY
+    ) {
+      const batch = pendingStats.slice(
+        offset,
+        offset + DIRECTORY_STAT_CONCURRENCY,
+      )
+      const results = await Promise.all(
+        batch.map(async ({ name }) => {
+          const stat = await fs.stat(path.join(dir, name)).catch(() => null)
+          return stat?.isFile() ? { name, createdAt: stat.mtimeMs } : null
+        }),
+      )
+      for (const item of results) {
+        if (!item) continue
+        nextMtimeByFile.set(item.name, item.createdAt)
+        info.push({
+          url: `${apiPath}/${item.name}`,
+          type,
+          createdAt: item.createdAt,
+        })
+      }
+    }
 
-  directoryFileCaches.set(type, {
-    dirMtimeMs: dirStat.mtimeMs,
-    revision,
-    mtimeByFile: nextMtimeByFile,
-    list: info,
-  })
-  return info
+    directoryFileCaches.set(type, {
+      dirMtimeMs: dirStat.mtimeMs,
+      revision,
+      mtimeByFile: nextMtimeByFile,
+      list: info,
+    })
+    return info
+  })()
+
+  directoryScanInflight.set(type, scanPromise)
+  try {
+    return await scanPromise
+  } finally {
+    if (directoryScanInflight.get(type) === scanPromise) {
+      directoryScanInflight.delete(type)
+    }
+  }
 }
 
 export async function listImages() {
-  const generatedInfo = await getFilesInfo(
-    GENERATED_IMAGES_DIR,
-    GENERATED_IMAGES_API_PATH,
-    'generated',
-  )
-  const inputInfo = await getFilesInfo(
-    INPUT_IMAGES_DIR,
-    INPUT_IMAGES_API_PATH,
-    'input',
-  )
+  const [generatedInfo, inputInfo] = await Promise.all([
+    getFilesInfo(GENERATED_IMAGES_DIR, GENERATED_IMAGES_API_PATH, 'generated'),
+    getFilesInfo(INPUT_IMAGES_DIR, INPUT_IMAGES_API_PATH, 'input'),
+  ])
 
   return [...generatedInfo, ...inputInfo].sort(
     (a, b) => b.createdAt - a.createdAt,

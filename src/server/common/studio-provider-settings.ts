@@ -1,4 +1,3 @@
-import fs from 'fs-extra'
 import path from 'path'
 import type { StudioProviderSettings } from '../../shared/studio-generation'
 import { getDataDir } from './data-dir'
@@ -26,8 +25,7 @@ class StudioProviderSettingsManager {
   )
 
   private async read(): Promise<StoredProviderSettings> {
-    await fs.ensureDir(this.root)
-    const saved = await this.store.read()
+    const saved = await this.store.read(true)
     return {
       novelai: {
         ...DEFAULT_SETTINGS.novelai,

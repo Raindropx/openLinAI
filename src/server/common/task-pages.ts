@@ -8,9 +8,18 @@ import { resourceRevision } from './resource-events'
 import { taskListActions } from '../../shared/task-list'
 
 const epoch = randomUUID()
+// Entware Node builds may omit Intl; keep the previous localeCompare fallback.
+const titleCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+  ? new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+  : {
+      compare: (a: string, b: string) =>
+        a.localeCompare(b, 'zh-CN', { numeric: true, sensitivity: 'base' }),
+    }
 const summaryCache = new WeakMap<Task, Task>()
 let cached: {
   revision: string
+  etag: string
+  catalogJson: string
   tasks: Task[]
   summaries: Task[]
   byId: Map<string, Task>
@@ -34,8 +43,15 @@ export async function taskSnapshot(): Promise<NonNullable<typeof cached>> {
     const summaries = tasks.map(summarizeTask)
     const folderIdSet = new Set(folders.map((folder) => folder.id))
     const folderNameById = new Map(folders.map((folder) => [folder.id, folder.name]))
+    const etag = `W/"${revision}"`
+    const catalogJson = JSON.stringify({
+      success: true,
+      data: { tasks: summaries, folders, revision },
+    })
     const snapshot = {
       revision,
+      etag,
+      catalogJson,
       tasks,
       summaries,
       folders,
@@ -91,7 +107,7 @@ export async function getTaskPage(options: { page: number; pageSize: number; ids
   if (keyword) tasks = tasks.filter((task) => [task.rawTemplate?.title, task.rawTemplate?.prompt, task.originalPrompt, task.rawTemplate?.folder, task.endpointName, task.status, task.folderId ? snapshot.folderNameById.get(task.folderId) : undefined].some((value) => String(value ?? '').toLocaleLowerCase('zh-CN').includes(keyword)))
   if (options.sort && options.sort !== 'default') {
     tasks = [...tasks].sort((a, b) => {
-      const title = () => (a.rawTemplate?.title || a.rawTemplate?.prompt || '').localeCompare(b.rawTemplate?.title || b.rawTemplate?.prompt || '', 'zh-CN', { numeric: true, sensitivity: 'base' })
+      const title = () => titleCollator.compare(a.rawTemplate?.title || a.rawTemplate?.prompt || '', b.rawTemplate?.title || b.rawTemplate?.prompt || '')
       return options.sort === 'time-asc' ? a.createdAt - b.createdAt : options.sort === 'title-asc' ? title() : options.sort === 'title-desc' ? -title() : b.createdAt - a.createdAt
     })
   }

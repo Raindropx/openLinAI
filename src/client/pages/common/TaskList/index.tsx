@@ -25,7 +25,6 @@ import {
   Select,
   Spin,
   Tooltip,
-  Typography,
   message,
   theme,
 } from 'antd'
@@ -34,6 +33,7 @@ import dayjs from 'dayjs'
 import { hc } from 'hono/client'
 import {
   useCallback,
+  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -251,6 +251,7 @@ export function TaskList({
     ? (gptImageSettings.workspaceListPageSize ?? 8)
     : (gptImageSettings.taskManagerPageSize ?? 12)
   const [searchText, setSearchText] = useState('')
+  const deferredSearchText = useDeferredValue(searchText)
   const [sortMode, setSortMode] = useState<ListSortMode>('default')
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
@@ -441,7 +442,7 @@ export function TaskList({
   }, [gptImageTasks])
 
   const searchedTasks = useMemo(() => {
-    const keyword = searchText.trim().toLocaleLowerCase('zh-CN')
+    const keyword = deferredSearchText.trim().toLocaleLowerCase('zh-CN')
     const matchedTasks = keyword
       ? gptImageTasks.filter((task) =>
           [
@@ -465,7 +466,7 @@ export function TaskList({
       getTitle: (task) =>
         task.rawTemplate?.title || task.rawTemplate?.prompt || '',
     })
-  }, [gptImageTasks, searchText, sortMode, folderNameById])
+  }, [gptImageTasks, deferredSearchText, sortMode, folderNameById])
 
   const filteredTasks = useMemo(
     () =>
@@ -533,7 +534,7 @@ export function TaskList({
     panelMode,
     folders.length,
     folderId,
-    searchText,
+    deferredSearchText,
     spaciousLayout,
     wideLayout,
     desktopWorkbench,
@@ -571,7 +572,7 @@ export function TaskList({
   })
   const visibleFolders = useMemo(() => {
     if (folderId) return []
-    const keyword = searchText.trim().toLocaleLowerCase()
+    const keyword = deferredSearchText.trim().toLocaleLowerCase()
     const matchedFolderIds = keyword
       ? new Set(
           searchedTasks.flatMap((task) =>
@@ -586,8 +587,8 @@ export function TaskList({
           folder.name.toLocaleLowerCase().includes(keyword) ||
           matchedFolderIds!.has(folder.id),
       )
-      .sort((a, b) => a.name.localeCompare(b.name))
-  }, [folderId, folders, searchText, searchedTasks])
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+  }, [folderId, folders, deferredSearchText, searchedTasks])
 
   const handleMove = async (ids: string[], targetFolderId: string) => {
     setMoving(true)
@@ -655,9 +656,10 @@ export function TaskList({
     })
   }
 
+  const reviewOpen = reviewImage !== null
   const reviewImages = useMemo(
     () =>
-      managementMode
+      managementMode && reviewOpen
         ? filteredTasks.flatMap((task) =>
             task.status === 'failed' && task.error
               ? []
@@ -668,7 +670,7 @@ export function TaskList({
                 })),
           )
         : [],
-    [filteredTasks, managementMode],
+    [filteredTasks, managementMode, reviewOpen],
   )
   // Track identity rather than a numeric position: SSE updates may insert tasks.
   const reviewIndex = reviewImage
@@ -753,7 +755,7 @@ export function TaskList({
 
   useEffect(() => {
     setPage(0)
-  }, [infiniteScroll, pageSize, searchText, sortMode, folderId])
+  }, [infiniteScroll, pageSize, deferredSearchText, sortMode, folderId])
 
   useEffect(() => {
     setSelectedIds([])
@@ -1255,7 +1257,9 @@ export function TaskList({
           <div className="flex min-h-64 items-center justify-center">
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description={searchText ? t('没有匹配的任务') : t('暂无生成任务')}
+              description={
+                deferredSearchText ? t('没有匹配的任务') : t('暂无生成任务')
+              }
             />
           </div>
         ) : (
@@ -1384,35 +1388,28 @@ export function TaskList({
                           >
                             {task.status === 'failed' && task.error ? (
                               <div className="flex w-full flex-col items-center justify-center p-2">
-                                <Typography.Text
-                                  type="danger"
-                                  strong
-                                  className="mb-1"
-                                >
+                                <span className="mb-1 font-semibold text-red-500">
                                   {t('生成失败')}
-                                </Typography.Text>
-                                <Typography.Text
-                                  type="danger"
-                                  className="w-full cursor-pointer text-center text-xs transition-colors hover:text-red-400!"
-                                  ellipsis={{ tooltip: task.error }}
-                                  onClick={() => {
-                                    if (task.error) {
-                                      copy(task.error)
-                                      message.success(t('错误信息已复制'))
-                                    }
-                                  }}
-                                >
-                                  {task.error}
-                                </Typography.Text>
+                                </span>
+                                <Tooltip title={task.error}>
+                                  <span
+                                    className="w-full cursor-pointer truncate text-center text-xs text-red-500 transition-colors hover:text-red-400"
+                                    onClick={() => {
+                                      if (task.error) {
+                                        copy(task.error)
+                                        message.success(t('错误信息已复制'))
+                                      }
+                                    }}
+                                  >
+                                    {task.error}
+                                  </span>
+                                </Tooltip>
                               </div>
                             ) : task.outputUrls.length === 0 ? (
                               <div className="flex w-full flex-col items-center justify-center gap-1 p-2 text-center">
-                                <Typography.Text
-                                  strong
-                                  className="text-amber-400!"
-                                >
+                                <span className="font-semibold text-amber-400">
                                   {t('运行中')}
-                                </Typography.Text>
+                                </span>
                                 <SyncOutlined className="text-amber-400" spin />
                               </div>
                             ) : task.outputUrls.length > 1 ? (
@@ -1478,13 +1475,12 @@ export function TaskList({
                               <div className="task-list-card-heading flex min-w-0 flex-col gap-1">
                                 <div className="task-list-card-title flex min-w-0 items-center gap-2">
                                   {task.rawTemplate?.title && (
-                                    <Typography.Text
-                                      strong
-                                      className="min-w-0 flex-1 truncate"
+                                    <span
+                                      className="min-w-0 flex-1 truncate font-semibold text-slate-100"
                                       title={task.rawTemplate.title}
                                     >
                                       {task.rawTemplate.title}
-                                    </Typography.Text>
+                                    </span>
                                   )}
                                   {(!isMobile || !managementMode) && (
                                     <div className="shrink-0 text-[11px] text-slate-500">
@@ -1499,25 +1495,22 @@ export function TaskList({
                                 )}
                               </div>
                               {task.rawTemplate?.prompt && (
-                                <Typography.Paragraph
-                                  type="secondary"
-                                  className="task-list-card-prompt app-accent-hover mb-0! cursor-pointer text-xs transition-colors"
-                                  ellipsis={{
-                                    rows: 2,
-                                    tooltip: {
-                                      title: task.rawTemplate.prompt,
-                                      placement: 'top',
-                                    },
-                                  }}
-                                  onClick={() => {
-                                    if (task.rawTemplate?.prompt) {
-                                      copy(task.rawTemplate.prompt)
-                                      message.success(t('提示词已复制'))
-                                    }
-                                  }}
+                                <Tooltip
+                                  title={task.rawTemplate.prompt}
+                                  placement="top"
                                 >
-                                  {task.rawTemplate.prompt}
-                                </Typography.Paragraph>
+                                  <p
+                                    className="task-list-card-prompt app-accent-hover mb-0! line-clamp-2 cursor-pointer text-xs text-slate-400 transition-colors"
+                                    onClick={() => {
+                                      if (task.rawTemplate?.prompt) {
+                                        copy(task.rawTemplate.prompt)
+                                        message.success(t('提示词已复制'))
+                                      }
+                                    }}
+                                  >
+                                    {task.rawTemplate.prompt}
+                                  </p>
+                                </Tooltip>
                               )}
                             </div>
 

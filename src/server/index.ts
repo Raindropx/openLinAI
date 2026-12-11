@@ -1,6 +1,8 @@
+import './polyfills'
+import 'dotenv/config'
+import './startup-migrations'
 import { serve } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
-import 'dotenv/config'
 import { Hono } from 'hono'
 import * as path from 'path'
 import chatApi from './api/chat'
@@ -22,8 +24,6 @@ import styleAnalyzeApi from './api/style-analyze'
 import veniceApi from './api/venice'
 import yunwuTokenApi from './api/yunwu-token'
 import { startThumbnailCacheMaintenance } from './common/static'
-import './polyfills'
-import './startup-migrations'
 
 const app = new Hono()
 
@@ -63,6 +63,12 @@ if (process.env.NODE_ENV !== 'development') {
     path: 'index.html',
   })
 
+  app.use('/assets/*', async (c, next) => {
+    await next()
+    if (c.res.status === 200) {
+      c.res.headers.set('Cache-Control', 'public, max-age=31536000, immutable')
+    }
+  })
   app.use('/*', serveStatic({ root: clientPath }))
   app.get('*', async (c, next) => {
     const isApiRequest = c.req.path === '/api' || c.req.path.startsWith('/api/')
@@ -72,6 +78,7 @@ if (process.env.NODE_ENV !== 'development') {
 
     // BrowserRouter routes only exist in the client. On a direct visit or
     // refresh, serve the SPA entry and let React Router resolve the URL.
+    c.header('Cache-Control', 'no-cache')
     return serveClientIndex(c, next)
   })
 }

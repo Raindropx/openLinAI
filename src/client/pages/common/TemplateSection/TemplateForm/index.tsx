@@ -8,7 +8,10 @@ import { Button, Form, message, Segmented } from 'antd'
 import { hc } from 'hono/client'
 import { useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/shallow'
-import { validateGptImageOptions } from '../../../../../shared/gpt-image-options'
+import {
+  usesLaoZhangNanoBanana3,
+  validateGptImageOptions,
+} from '../../../../../shared/gpt-image-options'
 import type { AppType } from '../../../../../server'
 import type { TaskTemplate } from '../../../../../server/common/template-manager'
 import type {
@@ -452,7 +455,13 @@ export function TemplateForm({
   }
 
   const promptValue = Form.useWatch('prompt', form) || ''
-  const isGif = Form.useWatch(['gptImageOptions', 'outputFormat'], form) === 'gif'
+  const outputFormat = Form.useWatch(['gptImageOptions', 'outputFormat'], form)
+  const outputEndpointId = Form.useWatch('endpointId', form)
+  const outputEndpoint = endpoints.find((item) => item.id === outputEndpointId)
+  const isGif = outputFormat === 'gif'
+  const isSheetGif =
+    isGif && outputEndpoint &&
+    usesLaoZhangNanoBanana3(outputEndpoint, imageUrls.length > 0)
 
   return (
     <>
@@ -553,34 +562,42 @@ export function TemplateForm({
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-2 [&>:last-child:nth-child(odd)]:col-span-2">
-              {(isGif || gptImageSettings.enable1K) && (
+              {((isGif && !isSheetGif) || gptImageSettings.enable1K) && (
                 <Button
                   onClick={() => handleTrial('1k')}
                   disabled={uploadingCount > 0}
                   size="large"
                   className="app-accent-outline grow"
                 >
-                  {isGif ? t('生成 GIF 动图') : t('生成1K图')}
+                  {isSheetGif
+                    ? t('生成 GIF（{0} 帧图）', ['1K'])
+                    : isGif
+                      ? t('生成 GIF 动图')
+                      : t('生成1K图')}
                 </Button>
               )}
-              {!isGif && gptImageSettings.enable2K && (
+              {(!isGif || isSheetGif) && gptImageSettings.enable2K && (
                 <Button
                   onClick={() => handleTrial('2k')}
                   disabled={uploadingCount > 0}
                   size="large"
                   className="grow"
                 >
-                  {t('生成2K图')}
+                  {isSheetGif
+                    ? t('生成 GIF（{0} 帧图）', ['2K'])
+                    : t('生成2K图')}
                 </Button>
               )}
-              {!isGif && gptImageSettings.enable4K && (
+              {(!isGif || isSheetGif) && gptImageSettings.enable4K && (
                 <Button
                   onClick={() => handleTrial('4k')}
                   disabled={uploadingCount > 0}
                   size="large"
                   className="grow"
                 >
-                  {t('生成4K图')}
+                  {isSheetGif
+                    ? t('生成 GIF（{0} 帧图）', ['4K'])
+                    : t('生成4K图')}
                 </Button>
               )}
               {showQualitySetting && <GenerationQualitySetting />}

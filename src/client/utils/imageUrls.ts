@@ -3,8 +3,11 @@ export function localImageVariant(
   src: string,
   variant: 'thumb' | 'metadata',
 ): string | undefined {
-  if (!/^\/api\/static\/images\/(generated|input)\/[^/?#]+(?:[?#]|$)/.test(src))
-    return undefined
+  const isStaticImage = /^\/api\/static\/images\/(generated|input)\/[^/?#]+(?:[?#]|$)/.test(src)
+  const isCharacterCardThumb =
+    variant === 'thumb' &&
+    /^\/api\/character-card\/[^/?#]+\/image(?:[?#]|$)/.test(src)
+  if (!isStaticImage && !isCharacterCardThumb) return undefined
   const url = new URL(src, 'http://localhost')
   url.searchParams.delete('thumb')
   url.searchParams.delete('metadata')

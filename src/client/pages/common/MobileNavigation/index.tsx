@@ -7,7 +7,7 @@ import {
   ToolOutlined,
   UnorderedListOutlined,
 } from '@ant-design/icons'
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import LinpxLogo from '../../../assets/icon/linpx.png'
 import LinpxSquareLogo from '../../../assets/icon/linpx2.png'
@@ -74,6 +74,19 @@ export function MobilePullBalance({
   useAppLanguage()
 
   const rootRef = useRef<HTMLDivElement>(null)
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia(MOBILE_BREAKPOINT).matches
+      : false,
+  )
+
+  useEffect(() => {
+    const mediaQuery = window.matchMedia(MOBILE_BREAKPOINT)
+    const update = () => setIsDesktop(mediaQuery.matches)
+    update()
+    mediaQuery.addEventListener('change', update)
+    return () => mediaQuery.removeEventListener('change', update)
+  }, [])
 
   useEffect(() => {
     if (disabled) return
@@ -188,9 +201,11 @@ export function MobilePullBalance({
   return (
     <div ref={rootRef} className="mobile-pull-balance-root">
       <div className="mobile-pull-balance-drawer lg:hidden" aria-hidden="true">
-        <div className="w-full max-w-md px-4">
-          <GPTImageQuota variant="pull" />
-        </div>
+        {!disabled && !isDesktop && (
+          <div className="w-full max-w-md px-4">
+            <GPTImageQuota variant="pull" />
+          </div>
+        )}
       </div>
       <div
         className="mobile-pull-balance-content"

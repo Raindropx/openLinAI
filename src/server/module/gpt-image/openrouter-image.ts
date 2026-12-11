@@ -8,7 +8,12 @@ import { TaskTemplate } from '../../common/template-manager'
 import { fetchWithTimeout } from '../utils/fetch'
 import { logger } from '../utils/logger'
 import { GptImageQuality, GptImageSize } from './enum'
-import { persistImages, readImageAsDataUrl } from './image-files'
+import {
+  decodeImageBase64,
+  persistImageBuffer,
+  persistImages,
+  readImageAsDataUrl,
+} from './image-files'
 import { buildPromptWithAspectRatio } from './index'
 import { summarizeProviderImageUsage } from './billing'
 
@@ -89,7 +94,13 @@ async function getImageModel(options: {
       expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
       models: new Map(data.data.map((item) => [item.id, item])),
     }
+    modelCache.delete(normalizedBaseURL)
     modelCache.set(normalizedBaseURL, cached)
+    while (modelCache.size > 16) {
+      const oldest = modelCache.keys().next().value
+      if (oldest === undefined) break
+      modelCache.delete(oldest)
+    }
   }
 
   const capability = cached.models.get(model)
@@ -289,17 +300,10 @@ async function runHandleOpenRouterImageGeneration(options: {
           : String(result.reason),
       )
 
-    const imageUrls = successful.flatMap((response) =>
-      (response.data || []).flatMap((item) => {
-        if (item.b64_json) {
-          return [
-            `data:${item.media_type || 'image/png'};base64,${item.b64_json}`,
-          ]
-        }
-        return item.url ? [item.url] : []
-      }),
+    const hasAnyImage = successful.some((response) =>
+      (response.data || []).some((item) => Boolean(item.b64_json || item.url)),
     )
-    if (imageUrls.length === 0) {
+    if (!hasAnyImage) {
       throw new Error(failedReasons[0] || 'OpenRouter 未返回图片数据')
     }
     if (failedReasons.length > 0) {
@@ -308,24 +312,41 @@ async function runHandleOpenRouterImageGeneration(options: {
       )
     }
 
-    const filenames = await persistImages(
-      imageUrls,
-      writeMetadata
-        ? {
-            prompt: buildPromptWithAspectRatio(template),
-            originalPrompt,
-            model,
-            engine: 'openrouter-images',
-            title: template.title,
-            endpointName,
-            requestedSize: size,
-            aspectRatio: template.aspectRatio || '1:1',
-            quality,
-            referenceImageCount: template.images.length,
-            generatedAt: new Date().toISOString(),
-          }
-        : undefined,
-    )
+    const metadata = writeMetadata
+      ? {
+          prompt: buildPromptWithAspectRatio(template),
+          originalPrompt,
+          model,
+          engine: 'openrouter-images',
+          title: template.title,
+          endpointName,
+          requestedSize: size,
+          aspectRatio: template.aspectRatio || '1:1',
+          quality,
+          referenceImageCount: template.images.length,
+          generatedAt: new Date().toISOString(),
+        }
+      : undefined
+
+    const filenames: string[] = []
+    for (const response of successful) {
+      for (const item of response.data || []) {
+        if (item.b64_json) {
+          const raw = item.b64_json
+          item.b64_json = undefined
+          const buffer = decodeImageBase64(raw)
+          const saved = await persistImageBuffer(
+            buffer,
+            item.media_type || 'image/png',
+            metadata,
+          )
+          if (saved) filenames.push(saved)
+        } else if (item.url) {
+          const saved = await persistImages([item.url], metadata)
+          filenames.push(...saved)
+        }
+      }
+    }
     if (filenames.length === 0) {
       throw new Error('OpenRouter 返回的图片格式不受支持或落盘失败')
     }

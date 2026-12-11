@@ -329,17 +329,25 @@ export const saveRestoredImageEndpoints = (endpoints: GptImageEndpoint[]): void 
 
 export const updateConfig = (newConfig: Partial<Config>): Config => {
   currentConfig = { ...currentConfig, ...newConfig }
+  const temporaryPath = `${CONFIG_FILE}.${uuidv4()}.tmp`
   try {
     if (!fs.existsSync(CONFIG_DIR)) {
       fs.mkdirSync(CONFIG_DIR, { recursive: true })
     }
     fs.writeFileSync(
-      CONFIG_FILE,
+      temporaryPath,
       JSON.stringify(currentConfig, null, 2),
       'utf-8',
     )
+    fs.renameSync(temporaryPath, CONFIG_FILE)
   } catch (error) {
     console.error('Failed to write config:', error)
+  } finally {
+    try {
+      if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath)
+    } catch {
+      // ignore cleanup errors
+    }
   }
   return currentConfig
 }

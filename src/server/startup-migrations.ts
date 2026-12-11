@@ -110,8 +110,22 @@ const isLegacyVideoTask = (value: unknown) =>
   isJsonObject(value.rawTemplate) &&
   value.rawTemplate.usageType === 'video'
 
+const cleanupStaleRestoreStaging = (dataDir: string) => {
+  const restoreTmpRoot = path.join(dataDir, '.tmp-restore')
+  if (!fs.existsSync(restoreTmpRoot)) return
+  try {
+    fs.rmSync(restoreTmpRoot, { recursive: true, force: true })
+  } catch (error) {
+    console.warn('[启动清理] 清理残留备份恢复临时目录失败:', error)
+  }
+}
+
 const runStartupMigrations = () => {
   const dataDir = getDataDir()
+  cleanupStaleRestoreStaging(dataDir)
+  const markerPath = path.join(dataDir, `.migration-${MIGRATION_VERSION}.done`)
+  if (fs.existsSync(markerPath)) return
+
   migrateLegacyTtsConfig(dataDir)
   quarantineLegacyRecords(
     dataDir,
@@ -125,6 +139,12 @@ const runStartupMigrations = () => {
     'video-tasks.json',
     isLegacyVideoTask,
   )
+  try {
+    fs.ensureDirSync(dataDir)
+    fs.writeFileSync(markerPath, new Date().toISOString(), 'utf-8')
+  } catch {
+    // 若标记写入失败，下次启动继续幂等检查
+  }
 }
 
 try {

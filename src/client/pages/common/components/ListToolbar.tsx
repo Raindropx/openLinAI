@@ -43,6 +43,11 @@ export const LIST_SORT_OPTIONS = [
   },
 ] satisfies Array<{ value: ListSortMode; label: string }>
 
+const titleCollator = new Intl.Collator('zh-CN', {
+  numeric: true,
+  sensitivity: 'base',
+})
+
 export function sortListItems<T>(
   items: T[],
   mode: ListSortMode,
@@ -54,10 +59,7 @@ export function sortListItems<T>(
 ) {
   const nextItems = [...items]
   const compareTitle = (a: T, b: T) =>
-    options.getTitle(a).localeCompare(options.getTitle(b), 'zh-CN', {
-      numeric: true,
-      sensitivity: 'base',
-    })
+    titleCollator.compare(options.getTitle(a), options.getTitle(b))
 
   switch (mode) {
     case 'time-asc':

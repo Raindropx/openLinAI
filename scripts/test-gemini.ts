@@ -149,7 +149,7 @@ async function main() {
         ...endpoint, prompt: 'mock', aspectRatio: '1:1', size: '1k', imagePaths: [],
         geminiSafetySettings: { HARM_CATEGORY_HARASSMENT: threshold },
       })
-      assert.deepEqual(request.body.safetySettings, [{ category: 'HARM_CATEGORY_HARASSMENT', threshold }])
+      assert.deepEqual(JSON.parse(request.serializedBody).safetySettings, [{ category: 'HARM_CATEGORY_HARASSMENT', threshold }])
     }
     await assert.rejects(buildGeminiImageRequest({
       ...endpoint, prompt: 'mock', aspectRatio: '1:1', size: '1k', imagePaths: [],

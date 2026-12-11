@@ -150,7 +150,7 @@ async function normalizeImageBuffer(
   return { buffer: sanitizeSvg(buffer), format }
 }
 
-async function persistImageBuffer(
+export async function persistImageBuffer(
   sourceBuffer: Buffer,
   mimeHint: string | null,
   generationMetadata?: GenerationMetadataInput,
@@ -194,19 +194,36 @@ async function persistImageBuffer(
   return filename
 }
 
+function isValidBase64Body(encoded: string, pad: number): boolean {
+  const end = encoded.length - pad
+  if (end <= 0) return false
+  for (let i = 0; i < end; i++) {
+    const c = encoded.charCodeAt(i)
+    const ok =
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 43 ||
+      c === 47
+    if (!ok) return false
+  }
+  return true
+}
+
 /** Images gateways may return a data URL prefix, whitespace or missing padding. */
 export function decodeImageBase64(value: string): Buffer {
   let encoded = value.trim()
-  if (/^data:/i.test(encoded)) {
-    encoded = encoded.replace(/^data:[^,]*;base64,/i, '')
+  if (encoded.length >= 5 && encoded.slice(0, 5).toLowerCase() === 'data:') {
+    const marker = encoded.toLowerCase().indexOf(';base64,')
+    if (marker >= 0) encoded = encoded.slice(marker + 8)
   }
   if (/\s/.test(encoded)) {
-    encoded = encoded.replace(/\s/g, '')
+    encoded = encoded.replace(/\s+/g, '')
   }
   const pad = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0
   if (
     !encoded ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) ||
+    !isValidBase64Body(encoded, pad) ||
     (encoded.length - pad) % 4 === 1
   )
     throw new Error('图片响应包含无效的 Base64 数据')

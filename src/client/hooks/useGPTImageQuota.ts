@@ -1,5 +1,5 @@
 import { hc } from 'hono/client'
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo } from 'react'
 import { create } from 'zustand'
 import type { AppType } from '../../server'
 import type { GPTImageQuotaResponse } from '../../server/api/gpt-image'
@@ -90,6 +90,9 @@ export const isPublicApiKey = (name?: string | null) =>
   name?.includes('公用') ||
   false
 
+let knownCompletedTasks: Set<string> | null = null
+let trackedEndpointId: string | null = null
+
 export function useGPTImageQuota() {
   const endpoints = useEnabledImageEndpoints()
   const { gptImageSettings } = useLocalSetting()
@@ -115,8 +118,7 @@ export function useGPTImageQuota() {
       ? `${selectedEndpoint.balanceEnabled}:${selectedEndpoint.balanceApiPath}:${selectedEndpoint.balanceResultJsonKey}:${selectedEndpoint.balanceAccessTokenConfigured}:${selectedEndpoint.baseURL}`
       : null
 
-  const { data: tasks } = useTasks()
-  const knownCompletedTasks = useRef<Set<string> | null>(null)
+  const { data: tasks } = useTasks(Boolean(activeEndpointId))
 
   const data = useQuotaStore((state) => state.data)
   const lastKey = useQuotaStore((state) => state.lastKey)
@@ -131,20 +133,25 @@ export function useGPTImageQuota() {
 
   useEffect(() => {
     fetchQuota(activeEndpointId, customBalanceConfig !== null)
-  }, [activeEndpointId, customBalanceConfig, selectedEndpoint, fetchQuota])
+  }, [activeEndpointId, customBalanceConfig, fetchQuota])
 
   useEffect(() => {
     if (!tasks || !activeEndpointId) return
 
+    if (trackedEndpointId !== activeEndpointId) {
+      trackedEndpointId = activeEndpointId
+      knownCompletedTasks = null
+    }
+
     // 假设第一页任务数量为前 20 条
     const recentTasks = tasks.slice(0, 20)
 
-    if (knownCompletedTasks.current === null) {
+    if (knownCompletedTasks === null) {
       // 初始化已完成任务集合
-      knownCompletedTasks.current = new Set()
+      knownCompletedTasks = new Set()
       for (const task of recentTasks) {
         if (task.status === 'completed') {
-          knownCompletedTasks.current.add(task.id)
+          knownCompletedTasks.add(task.id)
         }
       }
       return
@@ -153,9 +160,9 @@ export function useGPTImageQuota() {
     let hasNewCompletedTask = false
     for (const task of recentTasks) {
       if (task.status === 'completed') {
-        if (!knownCompletedTasks.current.has(task.id)) {
+        if (!knownCompletedTasks.has(task.id)) {
           hasNewCompletedTask = true
-          knownCompletedTasks.current.add(task.id)
+          knownCompletedTasks.add(task.id)
         }
       }
     }

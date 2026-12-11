@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, type StatsFs } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { TransformCallback } from 'node:stream'
@@ -38,6 +38,7 @@ export async function videoStorageRoot(requiredBytes = 0, writing = true) {
   } catch {
     throw new VideoStorageError('视频存储不可用：目录不存在、不可写或磁盘未挂载')
   }
+  let statfsInfo: StatsFs | undefined
   if (process.platform === 'linux' && process.env.VIDEO_STORAGE_MOUNT) {
     const mount = process.env.VIDEO_STORAGE_MOUNT
     if (!path.isAbsolute(mount))
@@ -54,8 +55,8 @@ export async function videoStorageRoot(requiredBytes = 0, writing = true) {
       return target === canonicalMount
     })
     if (!mounted) throw new VideoStorageError('外接视频存储未挂载')
-    const info = await fs.statfs(root)
-    if ([0x794c7630, 0x01021994].includes(info.type))
+    statfsInfo = await fs.statfs(root)
+    if ([0x794c7630, 0x01021994].includes(statfsInfo.type))
       throw new VideoStorageError('禁止将视频保存到 overlay 或 tmpfs')
     const [disk, system] = await Promise.all([fs.stat(root), fs.stat('/')])
     if (disk.dev === system.dev)
@@ -66,7 +67,7 @@ export async function videoStorageRoot(requiredBytes = 0, writing = true) {
     writing ? constants.W_OK | constants.R_OK : constants.R_OK,
   )
   if (!writing) return root
-  const stat = await fs.statfs(root)
+  const stat = statfsInfo ?? (await fs.statfs(root))
   const reserve = positiveEnv(
     'VIDEO_MIN_FREE_BYTES',
     128 * 1024 * 1024,

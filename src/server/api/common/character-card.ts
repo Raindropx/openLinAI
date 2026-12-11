@@ -90,14 +90,18 @@ const characterCardApi = new Hono()
     '/:id/image',
     zValidator('param', z.object({ id: z.string() })),
     async (c) => {
-      const image = await characterCardManager.getImage(c.req.valid('param').id)
-      if (!image) return c.notFound()
-      return new Response(new Uint8Array(image), {
-        headers: {
-          'Content-Type': 'image/png',
-          'Cache-Control': 'no-cache',
+      const response = await characterCardManager.serveImage(
+        c.req.valid('param').id,
+        {
+          thumb: c.req.query('thumb') === 'true',
+          hasVersion: Boolean(c.req.query('v')),
+          headOnly: c.req.method === 'HEAD',
+          ifNoneMatch: c.req.header('if-none-match'),
+          signal: c.req.raw.signal,
         },
-      })
+      )
+      if (!response) return c.notFound()
+      return response
     },
   )
   .put(

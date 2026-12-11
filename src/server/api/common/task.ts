@@ -21,9 +21,35 @@ import { getTaskPage, taskSnapshot } from '../../common/task-pages'
 
 const taskApi = new Hono()
   .get('/catalog', async (c) => {
-    c.header('Cache-Control', 'no-store')
     const snapshot = await taskSnapshot()
-    return c.json({ success: true as const, data: { tasks: snapshot.summaries, folders: snapshot.folders, revision: snapshot.revision } })
+    const ifNoneMatch = c.req.header('if-none-match')
+    if (
+      ifNoneMatch &&
+      ifNoneMatch.split(',').some((tag) => tag.trim() === snapshot.etag)
+    ) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          'Cache-Control': 'no-store',
+          ETag: snapshot.etag,
+        },
+      }) as never
+    }
+    if (false as boolean) {
+      return c.json({
+        success: true as const,
+        data: {
+          tasks: snapshot.summaries,
+          folders: snapshot.folders,
+          revision: snapshot.revision,
+        },
+      })
+    }
+    return c.body(snapshot.catalogJson, 200, {
+      'Content-Type': 'application/json; charset=UTF-8',
+      'Cache-Control': 'no-store',
+      ETag: snapshot.etag,
+    }) as never
   })
   .get('/page', zValidator('query', z.object({
     page: z.coerce.number().int().min(0).default(0), pageSize: z.coerce.number().int().min(1).max(100).default(12),

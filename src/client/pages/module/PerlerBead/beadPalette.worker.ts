@@ -1,11 +1,21 @@
 import { createBeadMatcher } from './beadPalette'
 import type { BeadConversion } from './types'
 
-self.onmessage = (event: MessageEvent<{ colors: string[]; conversion: BeadConversion }>) => {
+self.onmessage = (
+  event: MessageEvent<{
+    requestId?: number
+    colors: string[]
+    conversion: BeadConversion
+  }>,
+) => {
+  const { requestId, colors, conversion } = event.data
   try {
-    const match = createBeadMatcher(event.data.conversion)
-    self.postMessage({ mapping: event.data.colors.map((color) => [color, match(color)]) })
+    const match = createBeadMatcher(conversion)
+    self.postMessage({
+      requestId,
+      mapping: colors.map((color) => [color, match(color)]),
+    })
   } catch {
-    self.postMessage({ error: true })
+    self.postMessage({ requestId, error: true })
   }
 }

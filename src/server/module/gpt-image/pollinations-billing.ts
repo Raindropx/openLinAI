@@ -29,6 +29,7 @@ interface CachedModels {
 }
 
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000
+const MAX_MODEL_CACHE_ENTRIES = 16
 const modelCache = new Map<string, CachedModels>()
 
 function price(value: unknown) {
@@ -50,6 +51,13 @@ async function getModels(baseURL: string) {
   const models = Array.isArray(payload.data)
     ? (payload.data as PollinationsModel[])
     : []
+  if (
+    modelCache.size >= MAX_MODEL_CACHE_ENTRIES &&
+    !modelCache.has(normalized)
+  ) {
+    const oldest = modelCache.keys().next().value
+    if (oldest !== undefined) modelCache.delete(oldest)
+  }
   modelCache.set(normalized, {
     expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
     models,

@@ -52,6 +52,7 @@ export async function spicyRequest(
   return json
 }
 
+const MAX_SCHEMA_CACHE_ENTRIES = 64
 const schemaCache = new Map<string, { expiresAt: number; record: JsonObject }>()
 
 export async function getSpicyModel(
@@ -72,6 +73,16 @@ export async function getSpicyModel(
     throw new Error(`SpicyAPI 模型 ${model} 当前不可用于图片生成`)
   if (!record.inputSchema?.properties)
     throw new Error(`SpicyAPI 未返回模型 ${model} 的参数定义`)
+  if (schemaCache.size >= MAX_SCHEMA_CACHE_ENTRIES && !schemaCache.has(key)) {
+    const now = Date.now()
+    for (const [k, v] of schemaCache) {
+      if (v.expiresAt <= now) schemaCache.delete(k)
+    }
+    if (schemaCache.size >= MAX_SCHEMA_CACHE_ENTRIES) {
+      const oldest = schemaCache.keys().next().value
+      if (oldest !== undefined) schemaCache.delete(oldest)
+    }
+  }
   schemaCache.set(key, { expiresAt: Date.now() + 5 * 60 * 1000, record })
   return record
 }

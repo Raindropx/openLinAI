@@ -35,8 +35,10 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import {
   STUDIO_TOOLS,
   studioFileUrl,
+  studioMetadataUrl,
   studioSourceLabel,
   studioSourceTypeLabels,
+  studioThumbnailUrl,
   type StudioItem,
   type StudioTool,
 } from '../../../../shared/studio'
@@ -46,19 +48,22 @@ import type {
 } from '../../../../shared/studio-generation'
 import type { VideoRequest } from '../../../../shared/video'
 import { useLocalSetting } from '../../../hooks/useLocalSetting'
+import { useThumbnailCacheVersion } from '../../../hooks/useThumbnailCacheVersion'
 import { t, useAppLanguage } from '../../../i18n'
+import { subscribeResource } from '../../../service/resources'
 import { useGlobalStore } from '../../../store/global'
 import { getSecondaryAccentColor, useAppTheme } from '../../../theme'
+import {
+  fetchLocalImageMetadata,
+  getCachedImageMetadata,
+} from '../../../utils/imageUrls'
 import {
   getStudioProviderSettings,
   studioJson,
   studioRequest,
   uploadStudioFile,
 } from './api'
-import { CivitaiStudio } from './CivitaiStudio'
-import { VideoStudio } from './VideoStudio'
 import { GeneratedImageShelf } from './GeneratedImageShelf'
-import { NovelAIStudio } from './NovelAIStudio'
 import { ProviderBalance } from './ProviderBalance'
 import type { StudioGenerationParameters } from './studio-parameters'
 import { studioGenerationParameters } from './studio-parameters'
@@ -70,39 +75,93 @@ import {
 import './studio.css'
 import { PHOTOPEA_URL, usePhotopea } from './usePhotopea'
 
-const PerlerBead = lazy(() => import('../../module/PerlerBead').then((module) => ({ default: module.PerlerBead })))
+const CivitaiStudio = lazy(() =>
+  import('./CivitaiStudio').then((module) => ({
+    default: module.CivitaiStudio,
+  })),
+)
+const VideoStudio = lazy(() =>
+  import('./VideoStudio').then((module) => ({
+    default: module.VideoStudio,
+  })),
+)
+const NovelAIStudio = lazy(() =>
+  import('./NovelAIStudio').then((module) => ({
+    default: module.NovelAIStudio,
+  })),
+)
+const PerlerBead = lazy(() =>
+  import('../../module/PerlerBead').then((module) => ({
+    default: module.PerlerBead,
+  })),
+)
 
 function StudioShelfImage({ item }: { item: StudioItem }) {
   useAppLanguage()
-
-  const imageRef = useRef<HTMLImageElement>(null)
-  const [size, setSize] = useState<{ width: number; height: number } | null>(
-    null,
+  const thumbnailVersion = useThumbnailCacheVersion()
+  const metadataUrl =
+    item.width && item.height ? undefined : studioMetadataUrl(item.id)
+  const cachedMetadata = getCachedImageMetadata(metadataUrl)
+  const [fallbackSize, setFallbackSize] = useState<{
+    id: string
+    width: number
+    height: number
+  } | null>(() =>
+    cachedMetadata?.width && cachedMetadata.height
+      ? {
+          id: item.id,
+          width: cachedMetadata.width,
+          height: cachedMetadata.height,
+        }
+      : null,
   )
 
-  const updateSize = (image: HTMLImageElement) => {
-    if (image.naturalWidth && image.naturalHeight) {
-      setSize({ width: image.naturalWidth, height: image.naturalHeight })
-    }
-  }
-
   useEffect(() => {
-    if (imageRef.current?.complete) updateSize(imageRef.current)
-  }, [])
+    if (!metadataUrl) return
+    const cached = getCachedImageMetadata(metadataUrl)
+    if (cached?.width && cached.height) {
+      setFallbackSize({
+        id: item.id,
+        width: cached.width,
+        height: cached.height,
+      })
+      return
+    }
+    let cancelled = false
+    fetchLocalImageMetadata(metadataUrl)
+      .then((metadata) => {
+        if (!cancelled && metadata.width && metadata.height) {
+          setFallbackSize({
+            id: item.id,
+            width: metadata.width,
+            height: metadata.height,
+          })
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [item.id, metadataUrl])
+
+  const resolvedWidth =
+    item.width ?? (fallbackSize?.id === item.id ? fallbackSize.width : undefined)
+  const resolvedHeight =
+    item.height ??
+    (fallbackSize?.id === item.id ? fallbackSize.height : undefined)
 
   return (
     <>
       <img
-        ref={imageRef}
-        src={studioFileUrl(item.id)}
+        src={studioThumbnailUrl(item.id, item.format, thumbnailVersion)}
         alt={item.name}
         loading="lazy"
+        decoding="async"
         draggable={false}
-        onLoad={(event) => updateSize(event.currentTarget)}
       />
-      {size && (
+      {resolvedWidth && resolvedHeight && (
         <span className="studio-item-resolution">
-          {size.width}×{size.height}
+          {resolvedWidth}×{resolvedHeight}
         </span>
       )}
     </>
@@ -125,7 +184,14 @@ export function StudioPage({ active = true }: { active?: boolean }) {
   const [error, setError] = useState('')
   const [tab, setTab] = useState<StudioTool>(startPage)
   const wasActive = useRef(false)
-  const [perlerVisited, setPerlerVisited] = useState(false)
+  const [perlerVisited, setPerlerVisited] = useState(
+    startPage === 'perler-bead',
+  )
+  const [novelaiVisited, setNovelaiVisited] = useState(startPage === 'novelai')
+  const [civitaiVisited, setCivitaiVisited] = useState(startPage === 'civitai')
+  const [photopeaVisited, setPhotopeaVisited] = useState(
+    startPage === 'photopea',
+  )
   const [perlerImage, setPerlerImage] = useState<{ id: number; url: string }>()
   const [perlerShelfExpanded, setPerlerShelfExpanded] = useState(false)
   const [videoShelfExpanded, setVideoShelfExpanded] = useState(false)
@@ -220,6 +286,30 @@ export function StudioPage({ active = true }: { active?: boolean }) {
 
   // A keyed child owns the bridge so an explicit reload resets all command state.
   const editorRef = useRef<EditorHandle | null>(null)
+  const pendingEditorAction = useRef<
+    ((editor: EditorHandle) => Promise<void> | void) | null
+  >(null)
+
+  const runInPhotopea = (
+    work: (editor: EditorHandle) => Promise<void> | void,
+  ) => {
+    setPhotopeaVisited(true)
+    setTab('photopea')
+    setMobileShelf(false)
+    if (editorRef.current) {
+      return Promise.resolve(work(editorRef.current))
+    }
+    return new Promise<void>((resolve, reject) => {
+      pendingEditorAction.current = async (editor) => {
+        try {
+          await work(editor)
+          resolve()
+        } catch (err) {
+          reject(err)
+        }
+      }
+    })
+  }
 
   useEffect(() => {
     if (active && !wasActive.current) {
@@ -241,19 +331,32 @@ export function StudioPage({ active = true }: { active?: boolean }) {
       setTab('video')
     } else if (state.novelaiRequest) {
       setNovelaiRequest({ id: Date.now(), request: state.novelaiRequest })
+      setNovelaiVisited(true)
       setTab('novelai')
       setNovelaiPanel('parameters')
-    } else setTab('perler-bead')
+    } else {
+      setPerlerVisited(true)
+      setTab('perler-bead')
+    }
     setMobileShelf(false)
     const { novelaiRequest: _request, videoRequest: _videoRequest, studioTool: _tool, ...rest } = state
     navigate(location.pathname, { replace: true, state: rest })
   }, [active, location.pathname, location.state, navigate])
 
-  useEffect(() => { if (tab === 'perler-bead') setPerlerVisited(true) }, [tab])
+  useEffect(() => {
+    if (tab === 'perler-bead') setPerlerVisited(true)
+    else if (tab === 'novelai') setNovelaiVisited(true)
+    else if (tab === 'civitai') setCivitaiVisited(true)
+    else if (tab === 'photopea') setPhotopeaVisited(true)
+  }, [tab])
 
   useEffect(() => {
+    let unsubscribeStudio: (() => void) | undefined
     if (active) {
       void refresh()
+      unsubscribeStudio = subscribeResource('studio', () => {
+        void refresh()
+      })
       void getStudioProviderSettings()
         .then(setProviderSettings)
         .catch((failure) =>
@@ -265,7 +368,10 @@ export function StudioPage({ active = true }: { active?: boolean }) {
         )
     }
     window.addEventListener('studio-changed', refresh)
-    return () => window.removeEventListener('studio-changed', refresh)
+    return () => {
+      unsubscribeStudio?.()
+      window.removeEventListener('studio-changed', refresh)
+    }
   }, [active, refresh])
 
   async function action(work: () => Promise<void>) {
@@ -288,27 +394,20 @@ export function StudioPage({ active = true }: { active?: boolean }) {
         const item = await uploadStudioFile(file)
         addItem(item)
         if (open) {
-          setTab('photopea')
-          setMobileShelf(false)
-          await editorRef.current?.open(item)
+          await runInPhotopea((editor) => editor.open(item))
         }
       }
       message.success(t('已添加 {0} 个文件到暂存台', [files.length]))
     })
   }
   const openItem = (item: StudioItem) => {
-    setTab('photopea')
-    setMobileShelf(false)
-    void editorRef.current?.open(item)
+    void runInPhotopea((editor) => editor.open(item))
   }
   const addItemAsLayer = (item: StudioItem) => {
-    setMobileShelf(false)
-    void editorRef.current?.addAsLayer(item)
+    void runInPhotopea((editor) => editor.addAsLayer(item))
   }
   const openManualComposite = (item: StudioItem) => {
-    setTab('photopea')
-    setMobileShelf(false)
-    void editorRef.current?.openManualComposite(item)
+    void runInPhotopea((editor) => editor.openManualComposite(item))
   }
   const sendItemToPanel = (item: StudioItem) => {
     if (tab === 'photopea') return openItem(item)
@@ -499,14 +598,48 @@ export function StudioPage({ active = true }: { active?: boolean }) {
             </button>
           ))}
         </div>
-        {tab === 'video' && active && <div className="studio-video-panel" role="tabpanel" id="studio-panel-video" aria-labelledby="studio-tab-video">
-          <VideoStudio items={items} incomingReference={videoReference} incomingRequest={videoRequest} toolbarExtra={
-            <Button size="small" className="studio-perler-shelf-button"
-              icon={videoShelfExpanded ? <CaretRightOutlined /> : <CaretLeftOutlined />}
-              aria-expanded={videoShelfExpanded} aria-controls="studio-shelf"
-              onClick={() => setVideoShelfExpanded((expanded) => !expanded)}>{videoShelfExpanded ? t('收起暂存台') : t('展开暂存台')}</Button>
-          } />
-        </div>}
+        {tab === 'video' && active && (
+          <div
+            className="studio-video-panel"
+            role="tabpanel"
+            id="studio-panel-video"
+            aria-labelledby="studio-tab-video"
+          >
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center">
+                  <Spin />
+                </div>
+              }
+            >
+              <VideoStudio
+                items={items}
+                incomingReference={videoReference}
+                incomingRequest={videoRequest}
+                toolbarExtra={
+                  <Button
+                    size="small"
+                    className="studio-perler-shelf-button"
+                    icon={
+                      videoShelfExpanded ? (
+                        <CaretRightOutlined />
+                      ) : (
+                        <CaretLeftOutlined />
+                      )
+                    }
+                    aria-expanded={videoShelfExpanded}
+                    aria-controls="studio-shelf"
+                    onClick={() =>
+                      setVideoShelfExpanded((expanded) => !expanded)
+                    }
+                  >
+                    {videoShelfExpanded ? t('收起暂存台') : t('展开暂存台')}
+                  </Button>
+                }
+              />
+            </Suspense>
+          </div>
+        )}
         {(perlerVisited || tab === 'perler-bead') && (
           <div
             className="studio-perler-panel"
@@ -553,35 +686,45 @@ export function StudioPage({ active = true }: { active?: boolean }) {
             keyHint={providerSettings.civitai.keyHint}
           />
         )}
-        <div
-          className="studio-native-panel studio-novelai-panel"
-          style={{ display: tab === 'novelai' ? 'flex' : 'none' }}
-          role="tabpanel"
-          id="studio-panel-novelai"
-          aria-labelledby="studio-tab-novelai"
-        >
-          {providerSettings ? (
-            <NovelAIStudio
-              settings={providerSettings.novelai}
-              items={items}
-              onSettings={setProviderSettings}
-              onItems={addItems}
-              selectedItemId={selectedItemId}
-              onSelectItem={setSelectedItemId}
-              mobilePanel={novelaiPanel}
-              onMobilePanel={setNovelaiPanel}
-              incomingRequest={novelaiRequest}
-              incomingParameters={novelaiParameters}
-              incomingReference={novelaiReference}
-              incomingPreset={novelaiPreset}
-              onSavePreset={savePreset}
-              onOpenPhotopea={openItem}
-            />
-          ) : (
-            <Spin />
-          )}
-        </div>
-        {
+        {(novelaiVisited || tab === 'novelai') && (
+          <div
+            className="studio-native-panel studio-novelai-panel"
+            style={{ display: tab === 'novelai' ? 'flex' : 'none' }}
+            role="tabpanel"
+            id="studio-panel-novelai"
+            aria-labelledby="studio-tab-novelai"
+          >
+            {providerSettings ? (
+              <Suspense
+                fallback={
+                  <div className="flex h-full flex-1 items-center justify-center">
+                    <Spin />
+                  </div>
+                }
+              >
+                <NovelAIStudio
+                  settings={providerSettings.novelai}
+                  items={items}
+                  onSettings={setProviderSettings}
+                  onItems={addItems}
+                  selectedItemId={selectedItemId}
+                  onSelectItem={setSelectedItemId}
+                  mobilePanel={novelaiPanel}
+                  onMobilePanel={setNovelaiPanel}
+                  incomingRequest={novelaiRequest}
+                  incomingParameters={novelaiParameters}
+                  incomingReference={novelaiReference}
+                  incomingPreset={novelaiPreset}
+                  onSavePreset={savePreset}
+                  onOpenPhotopea={openItem}
+                />
+              </Suspense>
+            ) : (
+              <Spin />
+            )}
+          </div>
+        )}
+        {(civitaiVisited || tab === 'civitai') && (
           <div
             className="studio-native-panel studio-civitai-panel"
             style={{ display: tab === 'civitai' ? 'flex' : 'none' }}
@@ -590,69 +733,80 @@ export function StudioPage({ active = true }: { active?: boolean }) {
             aria-labelledby="studio-tab-civitai"
           >
             {providerSettings ? (
-              <CivitaiStudio
-                settings={providerSettings.civitai}
-                onSettings={setProviderSettings}
-                onItems={addItems}
-                items={items}
-                incomingParameters={civitaiParameters}
-                incomingReference={civitaiReference}
-                incomingPreset={civitaiPreset}
-                onSavePreset={savePreset}
-                selectedItemId={selectedItemId}
-                mobilePanel={civitaiPanel}
-                onMobilePanel={setCivitaiPanel}
-              />
+              <Suspense
+                fallback={
+                  <div className="flex h-full flex-1 items-center justify-center">
+                    <Spin />
+                  </div>
+                }
+              >
+                <CivitaiStudio
+                  settings={providerSettings.civitai}
+                  onSettings={setProviderSettings}
+                  onItems={addItems}
+                  items={items}
+                  incomingParameters={civitaiParameters}
+                  incomingReference={civitaiReference}
+                  incomingPreset={civitaiPreset}
+                  onSavePreset={savePreset}
+                  selectedItemId={selectedItemId}
+                  mobilePanel={civitaiPanel}
+                  onMobilePanel={setCivitaiPanel}
+                />
+              </Suspense>
             ) : (
               <Spin />
             )}
           </div>
-        }
-        <div
-          className="studio-editor-panel"
-          style={{ display: tab === 'photopea' ? 'flex' : 'none' }}
-          role="tabpanel"
-          id="studio-panel-photopea"
-          aria-labelledby="studio-tab-photopea"
-        >
-          <PhotopeaEditor
-            key={frameKey}
-            handleRef={editorRef}
-            onSaved={addItem}
-            onNew={() => setNewOpen(true)}
-            onOpen={() => pick(true)}
-            onReload={() =>
-              modal.confirm({
-                title: t('重新加载 Photopea？'),
-                content: t(
-                  '编辑器内尚未保存的修改会丢失。暂存台上的文件不受影响。',
-                ),
-                okText: t('重新加载'),
-                cancelText: t('取消'),
-                onOk: () => setFrameKey((key) => key + 1),
-              })
-            }
-            dragged={dragged}
-            externalDrag={externalDrag}
-            onDragEnter={(event) => {
-              if (event.dataTransfer.types.includes('Files'))
-                setExternalDrag(true)
-            }}
-            onDrop={(event) => {
-              event.preventDefault()
-              const id = event.dataTransfer.getData(
-                'application/x-linai-studio',
-              )
-              setDragged(null)
-              setExternalDrag(false)
-              const item = items.find((entry) => entry.id === id)
-              if (item) openItem(item)
-              else if (event.dataTransfer.files.length)
-                void importFiles(Array.from(event.dataTransfer.files), true)
-            }}
-            onDragLeave={() => setExternalDrag(false)}
-          />
-        </div>
+        )}
+        {(photopeaVisited || tab === 'photopea') && (
+          <div
+            className="studio-editor-panel"
+            style={{ display: tab === 'photopea' ? 'flex' : 'none' }}
+            role="tabpanel"
+            id="studio-panel-photopea"
+            aria-labelledby="studio-tab-photopea"
+          >
+            <PhotopeaEditor
+              key={frameKey}
+              handleRef={editorRef}
+              pendingActionRef={pendingEditorAction}
+              onSaved={addItem}
+              onNew={() => setNewOpen(true)}
+              onOpen={() => pick(true)}
+              onReload={() =>
+                modal.confirm({
+                  title: t('重新加载 Photopea？'),
+                  content: t(
+                    '编辑器内尚未保存的修改会丢失。暂存台上的文件不受影响。',
+                  ),
+                  okText: t('重新加载'),
+                  cancelText: t('取消'),
+                  onOk: () => setFrameKey((key) => key + 1),
+                })
+              }
+              dragged={dragged}
+              externalDrag={externalDrag}
+              onDragEnter={(event) => {
+                if (event.dataTransfer.types.includes('Files'))
+                  setExternalDrag(true)
+              }}
+              onDrop={(event) => {
+                event.preventDefault()
+                const id = event.dataTransfer.getData(
+                  'application/x-linai-studio',
+                )
+                setDragged(null)
+                setExternalDrag(false)
+                const item = items.find((entry) => entry.id === id)
+                if (item) openItem(item)
+                else if (event.dataTransfer.files.length)
+                  void importFiles(Array.from(event.dataTransfer.files), true)
+              }}
+              onDragLeave={() => setExternalDrag(false)}
+            />
+          </div>
+        )}
       </section>
       <aside
         id="studio-shelf"
@@ -1024,8 +1178,7 @@ export function StudioPage({ active = true }: { active?: boolean }) {
             return
           }
           setNewOpen(false)
-          setTab('photopea')
-          void editorRef.current?.create(width, height)
+          void runInPhotopea((editor) => editor.create(width, height))
         }}
       >
         <Form layout="vertical">
@@ -1072,6 +1225,7 @@ type EditorHandle = Pick<
 >
 function PhotopeaEditor({
   handleRef,
+  pendingActionRef,
   onSaved,
   onNew,
   onOpen,
@@ -1083,6 +1237,9 @@ function PhotopeaEditor({
   onDragLeave,
 }: {
   handleRef: React.RefObject<EditorHandle | null>
+  pendingActionRef: React.RefObject<
+    ((editor: EditorHandle) => Promise<void> | void) | null
+  >
   onSaved: (item: StudioItem) => void
   onNew: () => void
   onOpen: () => void
@@ -1097,6 +1254,16 @@ function PhotopeaEditor({
 
   const editor = usePhotopea({ onSaved, onNew, onOpen })
   handleRef.current = editor
+  useEffect(() => {
+    const action = pendingActionRef.current
+    if (action) {
+      pendingActionRef.current = null
+      void action(editor)
+    }
+    return () => {
+      if (handleRef.current === editor) handleRef.current = null
+    }
+  }, [editor, handleRef, pendingActionRef])
   return (
     <>
       <div className="studio-editor-toolbar">

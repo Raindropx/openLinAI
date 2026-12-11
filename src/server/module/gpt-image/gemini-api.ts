@@ -36,24 +36,34 @@ export async function requestGeminiJson(
   apiKey: string,
   body?: unknown,
   timeoutMs = 20000,
+  serializedBody?: string,
 ): Promise<any> {
   const key = apiKey.trim()
   if (!key) throw new GeminiApiError('Gemini API Key 未配置', 400)
-  const response = await fetchWithTimeout(url, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: {
-      Accept: 'application/json',
-      'x-goog-api-key': key,
-      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+  const hasPayload = serializedBody !== undefined || body !== undefined
+  const response = await fetchWithTimeout(
+    url,
+    {
+      method: hasPayload ? 'POST' : 'GET',
+      headers: {
+        Accept: 'application/json',
+        'x-goog-api-key': key,
+        ...(hasPayload ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(hasPayload
+        ? { body: serializedBody ?? JSON.stringify(body) }
+        : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error',
     },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(timeoutMs),
-    redirect: 'error',
-  }, timeoutMs)
+    timeoutMs,
+  )
   const payload = await response.json().catch(() => null)
   if (!response.ok) {
-    const message = typeof payload?.error?.message === 'string'
-      ? payload.error.message : `Gemini API 请求失败 (${response.status})`
+    const message =
+      typeof payload?.error?.message === 'string'
+        ? payload.error.message
+        : `Gemini API 请求失败 (${response.status})`
     throw new GeminiApiError(message.split(key).join('[redacted]'), response.status)
   }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload))
@@ -81,12 +91,12 @@ export async function buildGeminiImageRequest(options: GeminiImageRequestOptions
     throw new GeminiApiError(`该 Gemini 模型最多使用 ${capabilities.maxReferences} 张参考图`, 400)
   const parts: Array<
     { text: string } | { inlineData: { mimeType: string; data: string } }
-  > = [
-    { text: options.prompt },
-  ]
+  > = [{ text: options.prompt }]
   const requestLimit = 20 * 1000 * 1000
-  const fileSizes = await Promise.all(options.imagePaths.map(async (filename) => (await fs.stat(filename)).size))
-  if (fileSizes.reduce((sum, size) => sum + size, 0) * 4 / 3 >= requestLimit)
+  const fileSizes = await Promise.all(
+    options.imagePaths.map(async (filename) => (await fs.stat(filename)).size),
+  )
+  if ((fileSizes.reduce((sum, size) => sum + size, 0) * 4) / 3 >= requestLimit)
     throw new GeminiApiError('Gemini 请求超过 20 MB，请减少参考图数量或压缩图片', 400)
   for (const filename of options.imagePaths) {
     const mimeType = getImageMimeType(filename)
@@ -106,12 +116,13 @@ export async function buildGeminiImageRequest(options: GeminiImageRequestOptions
       },
     },
   }
-  // generateContent inline requests must stay below Google's 20 MB request limit.
-  if (Buffer.byteLength(JSON.stringify(body)) >= requestLimit)
+  // Serialize once and release the raw `parts` array so multi-image loops hold a single string.
+  const serializedBody = JSON.stringify(body)
+  if (Buffer.byteLength(serializedBody) >= requestLimit)
     throw new GeminiApiError('Gemini 请求超过 20 MB，请减少参考图数量或压缩图片', 400)
   return {
     url: `${geminiApiBaseURL(options.baseURL)}/models/${encodeURIComponent(model)}:generateContent`,
-    body,
+    serializedBody,
   }
 }
 
@@ -143,8 +154,11 @@ export function extractGeminiImageBuffers(payload: any): Buffer[] {
       if (part?.thought === true) continue
       const inline = part?.inlineData || part?.inline_data
       const mime = inline?.mimeType || inline?.mime_type
-      if (typeof inline?.data === 'string' && /^image\//.test(mime || ''))
-        buffers.push(decodeImageBase64(inline.data))
+      if (typeof inline?.data === 'string' && /^image\//.test(mime || '')) {
+        const raw = inline.data
+        inline.data = undefined
+        buffers.push(decodeImageBase64(raw))
+      }
     }
   }
   if (!buffers.length) {
@@ -161,7 +175,13 @@ export async function generateGeminiImage(
   apiKey: string,
 ) {
   // One paid submission per requested image. Do not retry on HTTP/network/body failures.
-  const payload = await requestGeminiJson(request.url, apiKey, request.body, 600000)
+  const payload = await requestGeminiJson(
+    request.url,
+    apiKey,
+    undefined,
+    600000,
+    request.serializedBody,
+  )
   const metadata = payload.usageMetadata
   return {
     buffers: extractGeminiImageBuffers(payload),

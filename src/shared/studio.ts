@@ -36,6 +36,8 @@ export interface StudioItem {
   name: string
   format: 'png' | 'jpeg' | 'webp' | 'gif' | 'psd'
   bytes: number
+  width?: number
+  height?: number
   createdAt: number
   pinned: boolean
   provenance: StudioProvenance
@@ -93,4 +95,20 @@ export function studioSourceTypeLabels(source: StudioProvenance) {
 
 export function studioFileUrl(id: string) {
   return `/api/studio/items/${encodeURIComponent(id)}/file`
+}
+
+export function studioThumbnailUrl(
+  id: string,
+  format?: StudioItem['format'],
+  cacheVersion = '',
+) {
+  const base = studioFileUrl(id)
+  if (format === 'gif' || format === 'psd') return base
+  return cacheVersion
+    ? `${base}?thumb=true&cacheVersion=${encodeURIComponent(cacheVersion)}`
+    : `${base}?thumb=true`
+}
+
+export function studioMetadataUrl(id: string) {
+  return `${studioFileUrl(id)}?metadata=true`
 }

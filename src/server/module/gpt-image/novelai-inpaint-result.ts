@@ -1,4 +1,5 @@
 import { PNG } from 'pngjs'
+import { encodeRgbaToPng } from '../../common/static/imageProcessor'
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 
@@ -40,22 +41,46 @@ function replacePngPixels(original: Buffer, updated: Buffer) {
 }
 
 /** V5 can return partially transparent pixels inside a mask without an alpha prompt. */
-export function makeNovelAIInpaintOpaque(image: Buffer, mask: Buffer, prompt: string) {
-  if (/\b(?:transparent background|has alpha|alpha transparency)\b/i.test(prompt)) return image
-  if (!image.subarray(0, 8).equals(PNG_SIGNATURE) || image[25] !== 6) return image
-  const result = PNG.sync.read(image)
+export async function makeNovelAIInpaintOpaque(
+  image: Buffer,
+  mask: Buffer,
+  prompt: string,
+): Promise<Buffer> {
+  if (/\b(?:transparent background|has alpha|alpha transparency)\b/i.test(prompt))
+    return image
+  if (!image.subarray(0, 8).equals(PNG_SIGNATURE) || image[25] !== 6)
+    return image
   const selected = PNG.sync.read(mask)
-  if (result.width !== selected.width || result.height !== selected.height)
+  const maskWidth = selected.width
+  const maskHeight = selected.height
+  const maskBits = new Uint8Array(maskWidth * maskHeight)
+  for (let i = 0; i < maskBits.length; i++) {
+    const off = i * 4
+    maskBits[i] =
+      selected.data[off] > 127 &&
+      selected.data[off + 1] > 127 &&
+      selected.data[off + 2] > 127
+        ? 1
+        : 0
+  }
+
+  const result = PNG.sync.read(image)
+  if (result.width !== maskWidth || result.height !== maskHeight)
     throw new Error('局部重绘结果与遮罩尺寸不一致')
 
   let changed = false
-  for (let offset = 0; offset < result.data.length; offset += 4) {
-    if (selected.data[offset] > 127 && selected.data[offset + 1] > 127 &&
-      selected.data[offset + 2] > 127 && result.data[offset + 3] < 255) {
+  for (let i = 0; i < maskBits.length; i++) {
+    const offset = i * 4
+    if (maskBits[i] && result.data[offset + 3] < 255) {
       result.data[offset + 3] = 255
       changed = true
     }
   }
   if (!changed) return image
-  return replacePngPixels(image, PNG.sync.write(result, { colorType: 6 }))
+  const updatedPng = await encodeRgbaToPng(
+    result.data,
+    result.width,
+    result.height,
+  )
+  return replacePngPixels(image, updatedPng)
 }

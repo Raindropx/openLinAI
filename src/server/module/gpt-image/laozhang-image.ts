@@ -3,6 +3,7 @@ import fs from 'fs-extra'
 import path from 'path'
 import {
   getLaoZhangImageFamily,
+  LAOZHANG_NANO_BANANA_3,
   normalizeLaoZhangModel,
 } from '../../../shared/laozhang'
 import type { GptImageEndpoint } from '../../common/config'
@@ -12,7 +13,7 @@ import { taskManager } from '../../common/task-manager'
 import type { TaskTemplate } from '../../common/template-manager'
 import { logger } from '../utils/logger'
 import type { GptImageQuality, GptImageSize } from './enum'
-import { persistImages } from './image-files'
+import { persistImageBuffer, persistImages } from './image-files'
 import { buildPromptWithAspectRatio } from './index'
 import {
   buildLaoZhangImageRequest,
@@ -98,7 +99,11 @@ async function runHandleLaoZhangImageGeneration(
           model,
           engine: 'laozhang-images',
           endpointName,
-          requestedSize: gptImageOptions?.outputFormat === 'gif' ? 'auto' : size,
+          requestedSize:
+            gptImageOptions?.outputFormat === 'gif' &&
+            model !== LAOZHANG_NANO_BANANA_3
+              ? 'auto'
+              : size,
           aspectRatio: template.aspectRatio || '1:1',
           quality: providerQuality,
           referenceImageCount: imagePaths.length,
@@ -109,11 +114,27 @@ async function runHandleLaoZhangImageGeneration(
     const count = Math.max(1, template.n || 1)
     for (let index = 0; index < count; index++) {
       try {
-        const saved = await persistImages(
-          await generateLaoZhangImage(request, builtRequest),
-          metadata,
-          gptImageOptions?.outputFormat,
-        )
+        const extracted = await generateLaoZhangImage(request, builtRequest)
+        const saved: string[] = []
+        for (const item of extracted) {
+          if (item.kind === 'buffer') {
+            const filename = await persistImageBuffer(
+              item.buffer,
+              item.mimeHint,
+              metadata,
+              gptImageOptions?.outputFormat,
+            )
+            if (filename) saved.push(filename)
+          } else {
+            saved.push(
+              ...(await persistImages(
+                [item.url],
+                metadata,
+                gptImageOptions?.outputFormat,
+              )),
+            )
+          }
+        }
         if (!saved.length) throw new Error('老张返回的图片无法保存')
         filenames.push(...saved)
         await taskManager.updateTask(task.id, {

@@ -3,7 +3,7 @@ import coco from './palettes/coco.json'
 import manman from './palettes/manman.json'
 import panpan from './palettes/panpan.json'
 import mixiaowo from './palettes/mixiaowo.json'
-import { hexToRgb } from './processing'
+import { hexToRgb } from './colorUtils'
 import { ciede2000 } from './colorMatching/ciede2000'
 import type { BeadConversion, BeadMatchAlgorithm, BeadPaletteId, CellResult } from './types'
 

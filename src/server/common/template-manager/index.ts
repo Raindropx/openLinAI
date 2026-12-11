@@ -64,17 +64,20 @@ class TemplateManager {
         createdAt: Date.now(),
       }
       fs.writeFileSync(this.dbPath, JSON.stringify([sample]), 'utf-8')
+      this.store.seedCacheSync([sample])
       return
     }
 
     // 校验现有文件是否可解析，损坏则备份并重建
     try {
       const data = fs.readFileSync(this.dbPath, 'utf-8')
-      JSON.parse(data)
+      const parsed = JSON.parse(data) as TaskTemplate[]
+      this.store.seedCacheSync(parsed)
     } catch (error) {
       console.error('templates.json 解析失败，正在备份并重建:', error)
       this.store.backupCorruptFileSync()
       fs.writeFileSync(this.dbPath, JSON.stringify([]), 'utf-8')
+      this.store.seedCacheSync([])
     }
   }
 
@@ -88,29 +91,74 @@ class TemplateManager {
   ): Promise<TaskTemplate> {
     return withImageLifecycle(async () => {
       await assertInputImagesExist(template.images || [])
-    const newTemplate: TaskTemplate = {
-      ...template,
-      images: template.images || [],
-      id: uuidv4(),
-      createdAt: Date.now(),
-    }
-    await this.store.mutate((list) => {
-      list.push(newTemplate)
-      return list
-    })
-    return newTemplate
+      const newTemplate: TaskTemplate = {
+        ...template,
+        images: template.images || [],
+        id: uuidv4(),
+        createdAt: Date.now(),
+      }
+      await this.store.mutate((list) => [...list, newTemplate], {
+        copyOnWrite: true,
+      })
+      return newTemplate
     })
   }
 
   public async deleteTemplate(id: string): Promise<boolean> {
     let deleted = false
-    await this.store.mutate((list) => {
-      const target = list.find((t) => t.id === id)
-      if (!target) return list
-      deleted = true
-      return list.filter((t) => t.id !== id)
-    })
+    await this.store.mutate(
+      (list) => {
+        const target = list.find((t) => t.id === id)
+        if (!target) return list
+        deleted = true
+        return list.filter((t) => t.id !== id)
+      },
+      { copyOnWrite: true },
+    )
     return deleted
+  }
+
+  public async deleteTemplates(ids: string[]): Promise<number> {
+    const selected = new Set(ids)
+    if (!selected.size) return 0
+    let deletedCount = 0
+    await this.store.mutate(
+      (list) => {
+        const next = list.filter((t) => {
+          if (!selected.has(t.id)) return true
+          deletedCount++
+          return false
+        })
+        return deletedCount ? next : list
+      },
+      { copyOnWrite: true },
+    )
+    return deletedCount
+  }
+
+  public async moveTemplates(ids: string[], folder: string): Promise<number> {
+    const selected = new Set(ids)
+    if (!selected.size) return 0
+    const normalizedFolder = folder || ''
+    let movedCount = 0
+    await this.store.mutate(
+      (list) => {
+        if (!list.some((t) => selected.has(t.id))) return list
+        return list.map((t) => {
+          if (!selected.has(t.id)) return t
+          movedCount++
+          return {
+            ...t,
+            ...(normalizedFolder !== (t.folder || '')
+              ? { sortOrder: undefined }
+              : {}),
+            folder: normalizedFolder,
+          }
+        })
+      },
+      { copyOnWrite: true },
+    )
+    return movedCount
   }
 
   public async updateTemplate(
@@ -124,6 +172,7 @@ class TemplateManager {
         | 'aspectRatio'
         | 'injectAspectRatio'
         | 'gpt2QualityOptimization'
+        | 'gptImageOptions'
         | 'folder'
         | 'images'
         | 'n'
@@ -132,38 +181,47 @@ class TemplateManager {
   ): Promise<TaskTemplate | null> {
     return withImageLifecycle(async () => {
       if (updates.images) await assertInputImagesExist(updates.images)
-    let result: TaskTemplate | null = null
-    await this.store.mutate((list) => {
-      const index = list.findIndex((t) => t.id === id)
-      if (index === -1) return list
-      list[index] = {
-        ...list[index],
-        ...(updates.folder !== undefined &&
-        updates.folder !== list[index].folder
-          ? { sortOrder: undefined }
-          : {}),
-        ...updates,
-      }
-      result = list[index]
-      return list
-    })
-    return result
+      let result: TaskTemplate | null = null
+      await this.store.mutate(
+        (list) => {
+          const index = list.findIndex((t) => t.id === id)
+          if (index === -1) return list
+          const next = [...list]
+          next[index] = {
+            ...list[index],
+            ...(updates.folder !== undefined &&
+            updates.folder !== list[index].folder
+              ? { sortOrder: undefined }
+              : {}),
+            ...updates,
+          }
+          result = next[index]
+          return next
+        },
+        { copyOnWrite: true },
+      )
+      return result
     })
   }
 
   public async reorderTemplates(orderedIds: string[]): Promise<boolean> {
     let updated = false
-    await this.store.mutate((list) => {
-      const templatesById = new Map(list.map((template) => [template.id, template]))
-      if (orderedIds.some((id) => !templatesById.has(id))) return list
+    await this.store.mutate(
+      (list) => {
+        const orderById = new Map(orderedIds.map((id, index) => [id, index]))
+        const existingIds = new Set(list.map((template) => template.id))
+        if (orderedIds.some((id) => !existingIds.has(id))) return list
 
-      orderedIds.forEach((id, index) => {
-        const template = templatesById.get(id)
-        if (template) template.sortOrder = index
-      })
-      updated = true
-      return list
-    })
+        updated = true
+        return list.map((template) => {
+          const sortOrder = orderById.get(template.id)
+          return sortOrder !== undefined && template.sortOrder !== sortOrder
+            ? { ...template, sortOrder }
+            : template
+        })
+      },
+      { copyOnWrite: true },
+    )
     return updated
   }
 
@@ -173,37 +231,43 @@ class TemplateManager {
   ): Promise<RenameFolderResult> {
     const normalizedNewFolder = newFolder.trim()
     let result: RenameFolderResult = { status: 'not-found' }
-    await this.store.mutate((list) => {
-      if (oldFolder === normalizedNewFolder) {
-        result = { status: 'same-name' }
-        return list
-      }
-
-      const sourceExists = list.some((template) => template.folder === oldFolder)
-      if (!sourceExists) return list
-
-      const targetExists = list.some(
-        (template) => template.folder === normalizedNewFolder,
-      )
-      if (targetExists) {
-        result = { status: 'conflict' }
-        return list
-      }
-
-      let updatedCount = 0
-      for (const t of list) {
-        if (t.folder === oldFolder) {
-          t.folder = normalizedNewFolder
-          updatedCount++
+    await this.store.mutate(
+      (list) => {
+        if (oldFolder === normalizedNewFolder) {
+          result = { status: 'same-name' }
+          return list
         }
-      }
-      result = {
-        status: 'renamed',
-        updatedCount,
-        newFolder: normalizedNewFolder,
-      }
-      return list
-    })
+
+        const sourceExists = list.some(
+          (template) => template.folder === oldFolder,
+        )
+        if (!sourceExists) return list
+
+        const targetExists = list.some(
+          (template) => template.folder === normalizedNewFolder,
+        )
+        if (targetExists) {
+          result = { status: 'conflict' }
+          return list
+        }
+
+        let updatedCount = 0
+        const next = list.map((t) => {
+          if (t.folder === oldFolder) {
+            updatedCount++
+            return { ...t, folder: normalizedNewFolder }
+          }
+          return t
+        })
+        result = {
+          status: 'renamed',
+          updatedCount,
+          newFolder: normalizedNewFolder,
+        }
+        return next
+      },
+      { copyOnWrite: true },
+    )
     return result
   }
 }

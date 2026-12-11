@@ -486,7 +486,17 @@ export function NovelAIStudio({
     saveDraft(undefined)
   }
 
-  function saveDraft(mask = maskDataUrl) {
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  )
+  const pendingMaskRef = useRef<string | undefined>(maskDataUrl)
+  pendingMaskRef.current = maskDataUrl
+
+  function flushDraft(mask = pendingMaskRef.current) {
+    if (draftTimerRef.current !== undefined) {
+      clearTimeout(draftTimerRef.current)
+      draftTimerRef.current = undefined
+    }
     try {
       window.localStorage.setItem(
         'studio-novelai-draft-v1',
@@ -496,6 +506,26 @@ export function NovelAIStudio({
       /* 浏览器禁用存储 */
     }
   }
+
+  function saveDraft(mask = maskDataUrl) {
+    pendingMaskRef.current = mask
+    if (draftTimerRef.current !== undefined) clearTimeout(draftTimerRef.current)
+    draftTimerRef.current = setTimeout(() => {
+      draftTimerRef.current = undefined
+      flushDraft(pendingMaskRef.current)
+    }, 300)
+  }
+
+  useEffect(() => {
+    const handlePageHide = () => {
+      if (draftTimerRef.current !== undefined) flushDraft()
+    }
+    window.addEventListener('pagehide', handlePageHide)
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide)
+      if (draftTimerRef.current !== undefined) flushDraft()
+    }
+  }, [])
 
   function clearUnsupportedPreciseReference(nextModel: string) {
     if (!nextModel.startsWith('nai-diffusion-4-5-'))

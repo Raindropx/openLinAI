@@ -30,12 +30,29 @@ interface Session extends TaskDownloadStatus {
   cancel?: () => void
 }
 const sessions = new Map<string, Session>()
+let sessionSweepTimer: ReturnType<typeof setTimeout> | undefined
+
+function sweepExpiredSessions() {
+  const now = Date.now()
+  for (const [id, session] of sessions) {
+    if (session.state !== 'running' && session.expiresAt < now) {
+      sessions.delete(id)
+    }
+  }
+}
+
+function scheduleSessionSweep() {
+  if (sessionSweepTimer || sessions.size === 0) return
+  sessionSweepTimer = setTimeout(() => {
+    sessionSweepTimer = undefined
+    sweepExpiredSessions()
+    if (sessions.size > 0) scheduleSessionSweep()
+  }, 60 * 1000)
+  sessionSweepTimer.unref()
+}
 
 function findSession(token: string) {
-  for (const [id, session] of sessions) {
-    if (session.state !== 'running' && session.expiresAt < Date.now())
-      sessions.delete(id)
-  }
+  sweepExpiredSessions()
   return sessions.get(token)
 }
 
@@ -43,6 +60,7 @@ function findSession(token: string) {
 async function resolveImage(
   url: string,
   archivePath: string,
+  generatedRoot: string,
 ): Promise<ZipDownloadEntry> {
   const prefix = `${GENERATED_IMAGES_API_PATH}/`
   const filename = url.startsWith(prefix)
@@ -56,9 +74,8 @@ async function resolveImage(
   )
     throw new Error(`图片地址错误：${archivePath}`)
   try {
-    const root = await fs.realpath(GENERATED_IMAGES_DIR)
-    const filePath = await fs.realpath(path.join(root, filename))
-    const relative = path.relative(root, filePath)
+    const filePath = await fs.realpath(path.join(generatedRoot, filename))
+    const relative = path.relative(generatedRoot, filePath)
     if (relative.startsWith('..') || path.isAbsolute(relative))
       throw new Error('Invalid image path')
     const stat = await fs.stat(filePath)
@@ -75,7 +92,7 @@ export async function prepareTaskDownload(
   name: string,
   language: 'zh-CN' | 'en-US',
 ) {
-  findSession('')
+  sweepExpiredSessions()
   const { tasks, folders } = await taskManager.getBackupSnapshot(true)
   const byId = new Map(tasks.map((task) => [task.id, task]))
   const folderNames = new Map(folders.map((folder) => [folder.id, folder.name]))
@@ -103,10 +120,11 @@ export async function prepareTaskDownload(
     files,
     language === 'en-US' ? 'Unknown endpoint' : '未知端点',
   )
+  const generatedRoot = await fs.realpath(GENERATED_IMAGES_DIR)
   const entries: ZipDownloadEntry[] = []
   // Preflight metadata only, without loading any image into memory.
   for (let i = 0; i < files.length; i++)
-    entries.push(await resolveImage(files[i].url, paths[i]))
+    entries.push(await resolveImage(files[i].url, paths[i], generatedRoot))
   return createZipDownloadSession(entries, name)
 }
 
@@ -114,7 +132,7 @@ export function createZipDownloadSession(
   entries: ZipDownloadEntry[],
   name: string,
 ) {
-  findSession('')
+  sweepExpiredSessions()
   // Finished sessions retain only the file plan (and small backup manifest)
   // for browser retries, and can make room for new work.
   if (sessions.size >= MAX_SESSIONS) {
@@ -134,6 +152,7 @@ export function createZipDownloadSession(
     totalFiles: entries.length,
     expiresAt: Date.now() + SESSION_TTL,
   })
+  scheduleSessionSweep()
   return { token, totalFiles: entries.length }
 }
 
@@ -171,6 +190,7 @@ export function streamTaskDownload(
     session.state = 'failed'
     session.error = error.message
     session.expiresAt = Date.now() + SESSION_TTL
+    scheduleSessionSweep()
     for (const input of inputs) input.destroy()
     // Stops yazl from opening subsequent entries after cancellation or failure.
     zip.emit('error', error)
@@ -186,6 +206,7 @@ export function streamTaskDownload(
     session.cancel = undefined
     session.state = 'completed'
     session.expiresAt = Date.now() + SESSION_TTL
+    scheduleSessionSweep()
   })
   for (const entry of session.files) {
     zip.addReadStreamLazy(

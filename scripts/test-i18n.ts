@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 
 async function main() {
   // Isolate browser storage and document state; never touch the user's real settings.
@@ -26,6 +27,9 @@ async function main() {
   assert.equal(t('设置'), '设置')
   assert.equal(document.documentElement.lang, 'zh-CN')
   setStoredLanguage('en-US')
+  for (let attempt = 0; attempt < 100 && t('设置') === '设置'; attempt++) {
+    await delay(10)
+  }
   assert.equal(t('设置'), 'Settings')
   assert.equal(t('生成图片', [], 'action'), 'Generate images')
   assert.equal(t('张', [], 'character-card'), 'cards')

@@ -1,6 +1,6 @@
 import { PictureOutlined, UploadOutlined } from '@ant-design/icons'
 import { Button, message, Modal, Upload } from 'antd'
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { changePendingImages } from '../../../../hooks/usePendingImages'
 import { useRecentImages } from '../../../../hooks/useRecentImages'
 import { t, useAppLanguage } from '../../../../i18n'
@@ -13,12 +13,17 @@ import {
   openGallery,
   type GalleryImageSelection,
 } from '../../components/Gallery'
-import { ImageEditorModal } from './ImageEdit/ImageEditorModal'
 import { ImageUploadItem } from './ImageEdit/ImageUploadItem'
 import {
   useImageEditUpload,
   type ImageEditTarget,
 } from './ImageEdit/useImageEditUpload'
+
+const ImageEditorModal = lazy(() =>
+  import('./ImageEdit/ImageEditorModal').then((m) => ({
+    default: m.ImageEditorModal,
+  })),
+)
 
 interface ImageUploadProps {
   value?: string[]
@@ -94,6 +99,11 @@ export function ImageUpload({
     onChange,
     addRecentImages,
   })
+
+  const [editorLoaded, setEditorLoaded] = useState(false)
+  useEffect(() => {
+    if (editTarget) setEditorLoaded(true)
+  }, [editTarget])
 
   const handleReplace = async (
     target: ImageEditTarget,
@@ -381,13 +391,17 @@ export function ImageUpload({
           </Button>
         </div>
       </Modal>
-      <ImageEditorModal
-        open={!!editTarget}
-        src={editTarget?.url || null}
-        onCancel={closeEditor}
-        onConfirm={handleEditConfirm}
-        onConfirmCopy={handleEditCopy}
-      />
+      {editorLoaded && (
+        <Suspense fallback={null}>
+          <ImageEditorModal
+            open={!!editTarget}
+            src={editTarget?.url || null}
+            onCancel={closeEditor}
+            onConfirm={handleEditConfirm}
+            onConfirmCopy={handleEditCopy}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

@@ -56,6 +56,26 @@ export class VideoManager {
   private ticking?: Promise<void>
   private idleTasksRevision?: number
   private stopped = false
+  private videoTasksCache?: {
+    source: Task[]
+    list: Array<Task & { video: VideoTask }>
+    byId: Map<string, Task & { video: VideoTask }>
+  }
+
+  private async videoTasks() {
+    const all = await taskManager.getTasks(true)
+    if (this.videoTasksCache?.source === all) return this.videoTasksCache
+    const list = all.filter(
+      (item): item is Task & { video: VideoTask } => Boolean(item.video),
+    )
+    const next = {
+      source: all,
+      list,
+      byId: new Map(list.map((item) => [item.id, item])),
+    }
+    this.videoTasksCache = next
+    return next
+  }
 
   private serial<T>(id: string, action: () => Promise<T>): Promise<T> {
     const next = (this.actions.get(id) ?? Promise.resolve())
@@ -71,11 +91,9 @@ export class VideoManager {
   }
 
   async task(id: string) {
-    const task = (await taskManager.getTasks(true)).find(
-      (item) => item.id === id && item.video,
-    )
+    const task = (await this.videoTasks()).byId.get(id)
     if (!task?.video) throw new Error('视频任务不存在')
-    return task as Task & { video: VideoTask }
+    return task
   }
 
   async create(raw: unknown) {
@@ -93,11 +111,8 @@ export class VideoManager {
       if (reference.type !== 'image')
         await this.network.validate(reference.remoteUrl)
     }
-    const all = await taskManager.getTasks(true)
-    if (
-      all.filter((task) => task.video && activeGeneration(task.video)).length >=
-      32
-    )
+    const { list } = await this.videoTasks()
+    if (list.filter((task) => activeGeneration(task.video)).length >= 32)
       throw new Error('视频生成队列已满，请等待现有任务完成')
     const id = randomUUID()
     const task: Task = {
@@ -130,8 +145,7 @@ export class VideoManager {
   }
 
   async recover() {
-    for (const task of await taskManager.getTasks(true)) {
-      if (!task.video) continue
+    for (const task of (await this.videoTasks()).list) {
       if (
         task.video.generationStatus === 'submitting' &&
         !task.video.remoteTaskId
@@ -200,9 +214,9 @@ export class VideoManager {
   private async tickOnce() {
     const rev = resourceRevision('tasks')
     let hasActiveWork = false
-    for (const task of await taskManager.getTasks(true)) {
+    for (const task of (await this.videoTasks()).list) {
       if (this.stopped) break
-      if (!task.video || this.deleting.has(task.id)) continue
+      if (this.deleting.has(task.id)) continue
       if (
         activeGeneration(task.video) ||
         task.video.retrievalStatus === 'queued'
@@ -271,7 +285,7 @@ export class VideoManager {
     if (!result.remoteUrl) throw new Error('服务商未提供可直连的视频地址')
     const endpoint =
       result.providerMedia &&
-      (await videoEndpointSettings.read()).find(
+      (await videoEndpointSettings.read(true)).find(
         (endpoint) => endpoint.id === providerId,
       )
     if (endpoint && endpoint.network === 'local') {
@@ -784,9 +798,7 @@ export class VideoManager {
         )
         runs.forEach((run) => run.controller.abort())
         await Promise.all(runs.map((run) => run.done))
-        const task = (await taskManager.getTasks(true)).find(
-          (item) => item.id === id,
-        )
+        const task = (await this.videoTasks()).byId.get(id)
         if (task?.video)
           await taskManager.mutateVideoTask(id, (value) => {
             if (activeGeneration(value)) value.generationStatus = 'cancelled'

@@ -3,7 +3,12 @@ import path from 'path'
 import { v4 as uuidv4 } from 'uuid'
 import { getDataDir } from '../data-dir'
 import { SafeJsonStore } from '../safe-json-store'
-import { IMAGE_UPLOAD_MAX_BYTES } from '../static'
+import {
+  deleteCustomThumbnails,
+  ensureCustomThumbnail,
+  IMAGE_UPLOAD_MAX_BYTES,
+  streamStaticFile,
+} from '../static'
 
 export type CharacterCardFormat = 'json' | 'png'
 
@@ -29,6 +34,9 @@ export interface CharacterCardInput {
   card: Record<string, unknown>
   pngData?: string
 }
+
+const PNG_DATA_URL_PREFIX = 'data:image/png;base64,'
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
 class CharacterCardManager {
   private cardsDir: string
@@ -72,19 +80,15 @@ class CharacterCardManager {
   }
 
   private async writePng(id: string, pngData: string): Promise<string> {
-    const match = pngData.match(/^data:image\/png;base64,(.+)$/)
-    if (!match) throw new Error('角色卡图片必须为 PNG')
+    if (!pngData.startsWith(PNG_DATA_URL_PREFIX) || pngData.length <= PNG_DATA_URL_PREFIX.length) {
+      throw new Error('角色卡图片必须为 PNG')
+    }
 
-    const buffer = Buffer.from(match[1], 'base64')
+    const buffer = Buffer.from(pngData.slice(PNG_DATA_URL_PREFIX.length), 'base64')
     if (buffer.length > IMAGE_UPLOAD_MAX_BYTES) {
       throw new Error('角色卡 PNG 不能超过 16 MiB')
     }
-    if (
-      buffer.length < 8 ||
-      !buffer
-        .subarray(0, 8)
-        .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-    ) {
+    if (buffer.length < 8 || !buffer.subarray(0, 8).equals(PNG_MAGIC)) {
       throw new Error('角色卡图片不是有效的 PNG')
     }
 
@@ -101,7 +105,7 @@ class CharacterCardManager {
   }
 
   async getAll() {
-    const cards = (await this.store.read()) ?? []
+    const cards = (await this.store.read(true)) ?? []
     return cards
       .slice()
       .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -126,7 +130,9 @@ class CharacterCardManager {
       }
 
       try {
-        await this.store.mutate((items) => [...items, record])
+        await this.store.mutate((items) => [...items, record], {
+          copyOnWrite: true,
+        })
       } catch (error) {
         if (record.imageFile) {
           await fs
@@ -141,7 +147,7 @@ class CharacterCardManager {
 
   async update(id: string, input: CharacterCardInput) {
     return this.enqueueMutation(async () => {
-      const items = (await this.store.read()) ?? []
+      const items = (await this.store.read(true)) ?? []
       const existing = items.find((item) => item.id === id)
       if (!existing) return null
 
@@ -153,19 +159,21 @@ class CharacterCardManager {
 
       let updated: CharacterCardRecord | null = null
       try {
-        await this.store.mutate((cards) =>
-          cards.map((item) => {
-            if (item.id !== id) return item
-            updated = {
-              ...item,
-              name: input.name.trim() || '未命名角色',
-              format: input.format,
-              card: input.card,
-              updatedAt: Date.now(),
-              imageFile: newImageFile,
-            }
-            return updated
-          }),
+        await this.store.mutate(
+          (cards) =>
+            cards.map((item) => {
+              if (item.id !== id) return item
+              updated = {
+                ...item,
+                name: input.name.trim() || '未命名角色',
+                format: input.format,
+                card: input.card,
+                updatedAt: Date.now(),
+                imageFile: newImageFile,
+              }
+              return updated
+            }),
+          { copyOnWrite: true },
         )
       } catch (error) {
         if (newImageFile) {
@@ -188,6 +196,10 @@ class CharacterCardManager {
       if (existing.format === 'png') {
         const oldImageFile = this.getImageFile(existing)
         if (oldImageFile !== newImageFile) {
+          await deleteCustomThumbnails(
+            'character-card',
+            path.parse(oldImageFile).name,
+          ).catch(() => undefined)
           await fs
             .remove(this.getImagePath(oldImageFile))
             .catch(() => undefined)
@@ -200,14 +212,22 @@ class CharacterCardManager {
   async delete(id: string) {
     return this.enqueueMutation(async () => {
       let deleted: CharacterCardRecord | undefined
-      await this.store.mutate((items) => {
-        deleted = items.find((item) => item.id === id)
-        return items.filter((item) => item.id !== id)
-      })
+      await this.store.mutate(
+        (items) => {
+          deleted = items.find((item) => item.id === id)
+          return items.filter((item) => item.id !== id)
+        },
+        { copyOnWrite: true },
+      )
       if (!deleted) return false
       if (deleted.format === 'png') {
+        const oldImageFile = this.getImageFile(deleted)
+        await deleteCustomThumbnails(
+          'character-card',
+          path.parse(oldImageFile).name,
+        ).catch(() => undefined)
         await fs
-          .remove(this.getImagePath(this.getImageFile(deleted)))
+          .remove(this.getImagePath(oldImageFile))
           .catch(() => undefined)
       }
       return true
@@ -215,12 +235,59 @@ class CharacterCardManager {
   }
 
   async getImage(id: string) {
-    const cards = (await this.store.read()) ?? []
+    const cards = (await this.store.read(true)) ?? []
     const card = cards.find((item) => item.id === id && item.format === 'png')
     if (!card) return null
     const imagePath = this.getImagePath(this.getImageFile(card))
     if (!(await fs.pathExists(imagePath))) return null
     return fs.readFile(imagePath)
+  }
+
+  async serveImage(
+    id: string,
+    options: {
+      thumb?: boolean
+      hasVersion?: boolean
+      headOnly?: boolean
+      ifNoneMatch?: string | null
+      signal?: AbortSignal
+    } = {},
+  ): Promise<Response | null> {
+    const cards = (await this.store.read(true)) ?? []
+    const card = cards.find((item) => item.id === id && item.format === 'png')
+    if (!card) return null
+    const imageFile = this.getImageFile(card)
+    const imagePath = this.getImagePath(imageFile)
+    if (!(await fs.pathExists(imagePath))) return null
+
+    const cacheControl = options.hasVersion
+      ? 'private, max-age=86400, immutable'
+      : 'no-cache'
+
+    if (options.thumb) {
+      const thumb = await ensureCustomThumbnail(
+        imagePath,
+        'character-card',
+        path.parse(imageFile).name,
+        options.signal,
+      )
+      if (thumb) {
+        const thumbResponse = await streamStaticFile(thumb.filePath, {
+          contentType: thumb.contentType,
+          cacheControl,
+          headOnly: options.headOnly,
+          ifNoneMatch: options.ifNoneMatch,
+        })
+        if (thumbResponse) return thumbResponse
+      }
+    }
+
+    return streamStaticFile(imagePath, {
+      contentType: 'image/png',
+      cacheControl,
+      headOnly: options.headOnly,
+      ifNoneMatch: options.ifNoneMatch,
+    })
   }
 }
 

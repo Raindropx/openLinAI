@@ -1,5 +1,14 @@
 /** Public capability helpers shared by settings, model catalog and generation. */
 export const LAOZHANG_BASE_URL = 'https://api.laozhang.ai/v1'
+export const LAOZHANG_NANO_BANANA_3 = 'gemini-nano-banana-3'
+export const NANO_BANANA_3_EXTRA_RATIOS = [
+  '4:5',
+  '5:4',
+  '1:4',
+  '4:1',
+  '1:8',
+  '8:1',
+]
 export const LAOZHANG_HOSTS = [
   'api.laozhang.ai',
   'api2.laozhang.ai',
@@ -34,6 +43,7 @@ export function getLaoZhangImageFamily(
       'gemini-3.1-flash-lite-image',
       'gemini-3.1-flash-image',
       'gemini-3-pro-image',
+      LAOZHANG_NANO_BANANA_3,
     ].includes(id)
   )
     return 'gemini'

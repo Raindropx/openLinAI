@@ -5,8 +5,10 @@ import {
 } from '@ant-design/icons'
 import { Button, Checkbox, Form, Input, InputNumber, Select } from 'antd'
 import classnames from 'classnames'
-import React, { useEffect, useState } from 'react'
+import React, { lazy, Suspense, useEffect, useState } from 'react'
 import { geminiImageCapabilities } from '../../../../../shared/gemini'
+import { usesLaoZhangNanoBanana3 } from '../../../../../shared/gpt-image-options'
+import { NANO_BANANA_3_EXTRA_RATIOS } from '../../../../../shared/laozhang'
 import {
   resolveImageEndpointId,
   useEnabledImageEndpoints,
@@ -17,8 +19,13 @@ import { GPTImageQuota } from '../../Header/GPTImageQuota'
 import { FolderFormItem } from './FolderSelectInput'
 import { ImageUpload } from './ImageUpload'
 import { GptImageOutputOptions } from './GptImageOutputOptions'
-import { StyleExtractModal } from './StyleExtractModal'
-import { StylePresetModal } from './StylePresetModal'
+
+const StyleExtractModal = lazy(() =>
+  import('./StyleExtractModal').then((m) => ({ default: m.StyleExtractModal })),
+)
+const StylePresetModal = lazy(() =>
+  import('./StylePresetModal').then((m) => ({ default: m.StylePresetModal })),
+)
 
 function EndpointSelectFormItem({
   className,
@@ -127,6 +134,8 @@ function AspectRatioFormItem({ className }: { className?: string }) {
   const endpointId = Form.useWatch('endpointId', form)
   const images = Form.useWatch('images', form) as string[] | undefined
   const endpoint = endpoints.find((item) => item.id === endpointId)
+  const nanoBanana3 =
+    endpoint && usesLaoZhangNanoBanana3(endpoint, Boolean(images?.length))
   let geminiRatios: string[] | undefined
   if (endpoint?.engine === 'gemini-images') {
     try {
@@ -156,11 +165,9 @@ function AspectRatioFormItem({ className }: { className?: string }) {
           { label: '9:16', value: '9:16' },
           { label: '1:2', value: '1:2' },
           { label: '9:21', value: '9:21' },
-          ...(geminiRatios
-            ? geminiRatios.filter((ratio) =>
-                ['4:5', '5:4', '1:4', '4:1', '1:8', '8:1'].includes(ratio),
-              ).map((ratio) => ({ label: ratio, value: ratio }))
-            : []),
+          ...NANO_BANANA_3_EXTRA_RATIOS.filter(
+            (ratio) => nanoBanana3 || geminiRatios?.includes(ratio),
+          ).map((ratio) => ({ label: ratio, value: ratio })),
           { label: 'Auto', value: 'auto' },
         ].map((option) => ({
           ...option,
@@ -226,7 +233,9 @@ function PromptFormItem({
   useAppLanguage()
 
   const [styleExtractOpen, setStyleExtractOpen] = useState(false)
+  const [styleExtractLoaded, setStyleExtractLoaded] = useState(false)
   const [stylePresetOpen, setStylePresetOpen] = useState(false)
+  const [stylePresetLoaded, setStylePresetLoaded] = useState(false)
 
   return (
     <>
@@ -241,7 +250,10 @@ function PromptFormItem({
                 size="small"
                 icon={<BgColorsOutlined />}
                 className="px-0!"
-                onClick={() => setStylePresetOpen(true)}
+                onClick={() => {
+                  setStylePresetLoaded(true)
+                  setStylePresetOpen(true)
+                }}
               >
                 {t('风格预设')}
               </Button>
@@ -250,7 +262,10 @@ function PromptFormItem({
                 size="small"
                 icon={<ExperimentOutlined />}
                 className="px-0!"
-                onClick={() => setStyleExtractOpen(true)}
+                onClick={() => {
+                  setStyleExtractLoaded(true)
+                  setStyleExtractOpen(true)
+                }}
               >
                 {t('图片风格提取')}
               </Button>
@@ -281,24 +296,32 @@ function PromptFormItem({
           style={{ resize: 'none' }}
         />
       </Form.Item>
-      <StylePresetModal
-        open={stylePresetOpen}
-        currentPrompt={form.getFieldValue('prompt') || ''}
-        onClose={() => setStylePresetOpen(false)}
-        onApply={(prompt) => {
-          form.setFieldsValue({ prompt })
-          setStylePresetOpen(false)
-        }}
-      />
-      <StyleExtractModal
-        open={styleExtractOpen}
-        currentPrompt={form.getFieldValue('prompt') || ''}
-        onClose={() => setStyleExtractOpen(false)}
-        onApply={(prompt) => {
-          form.setFieldsValue({ prompt })
-          setStyleExtractOpen(false)
-        }}
-      />
+      {stylePresetLoaded && (
+        <Suspense fallback={null}>
+          <StylePresetModal
+            open={stylePresetOpen}
+            currentPrompt={form.getFieldValue('prompt') || ''}
+            onClose={() => setStylePresetOpen(false)}
+            onApply={(prompt) => {
+              form.setFieldsValue({ prompt })
+              setStylePresetOpen(false)
+            }}
+          />
+        </Suspense>
+      )}
+      {styleExtractLoaded && (
+        <Suspense fallback={null}>
+          <StyleExtractModal
+            open={styleExtractOpen}
+            currentPrompt={form.getFieldValue('prompt') || ''}
+            onClose={() => setStyleExtractOpen(false)}
+            onApply={(prompt) => {
+              form.setFieldsValue({ prompt })
+              setStyleExtractOpen(false)
+            }}
+          />
+        </Suspense>
+      )}
     </>
   )
 }

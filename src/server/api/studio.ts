@@ -14,7 +14,8 @@ import {
   type CivitaiModelSearchResult,
   type CivitaiModelSummary,
 } from '../../shared/studio-generation'
-import { studioManager, studioMimeType } from '../common/studio-manager'
+import { publishResource } from '../common/resource-events'
+import { studioManager } from '../common/studio-manager'
 import { studioProviderSettings } from '../common/studio-provider-settings'
 import { taskManager } from '../common/task-manager'
 import { INPUT_IMAGES_DIR } from '../common/static'
@@ -151,7 +152,7 @@ const studioApi = new Hono()
     ),
   )
   .get('/items', async (c) =>
-    c.json({ success: true as const, data: await studioManager.list() }),
+    c.json({ success: true as const, data: await studioManager.list(true) }),
   )
   .get('/providers', async (c) =>
     c.json({
@@ -282,6 +283,7 @@ const studioApi = new Hono()
     await fs.ensureDir(INPUT_IMAGES_DIR)
     const filename = `novelai-mask-${uuidv4()}.png`
     await fs.writeFile(path.join(INPUT_IMAGES_DIR, filename), buffer, { flag: 'wx' })
+    publishResource('images')
     return c.json({ success: true as const, data: { url: `${INPUT_IMAGES_API_PATH}/${filename}` } })
   })
   .post(
@@ -534,17 +536,32 @@ const studioApi = new Hono()
         data: await studioManager.remove(c.req.valid('json').ids, true),
       }),
   )
-  .get('/items/:id/file', zValidator('param', idSchema), async (c) => {
-    const { item, buffer } = await studioManager.file(c.req.valid('param').id)
-    return new Response(new Uint8Array(buffer), {
-      headers: {
-        'Content-Type': studioMimeType(item.format),
-        'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(item.name)}`,
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-      },
-    })
-  })
+  .get(
+    '/items/:id/file',
+    zValidator('param', idSchema),
+    zValidator(
+      'query',
+      z.object({
+        thumb: z.string().optional(),
+        metadata: z.string().optional(),
+      }),
+    ),
+    async (c) => {
+      const { id } = c.req.valid('param')
+      const { thumb, metadata } = c.req.valid('query')
+      if (metadata === 'true') {
+        const info = await studioManager.fileMetadata(id)
+        c.header('Cache-Control', 'private, max-age=86400, immutable')
+        return c.json(info)
+      }
+      return studioManager.serveFile(id, {
+        thumb: thumb === 'true',
+        headOnly: c.req.method === 'HEAD',
+        ifNoneMatch: c.req.header('If-None-Match'),
+        signal: c.req.raw.signal,
+      })
+    },
+  )
   .get('/items/:id/manual-composite/:layer',
     zValidator('param', idSchema.extend({ layer: z.enum(['base', 'overlay']) })), async (c) => {
       const { id, layer } = c.req.valid('param')

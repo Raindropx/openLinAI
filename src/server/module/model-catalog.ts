@@ -48,6 +48,7 @@ interface CompatibleModelRecord {
 }
 
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000
+const MAX_MODEL_CACHE_ENTRIES = 64
 const modelCache = new Map<string, CachedCatalog>()
 
 function normalizeBaseURL(value: string) {
@@ -489,6 +490,19 @@ export async function listModelCatalog(options: {
     }
   }
 
+  if (
+    modelCache.size >= MAX_MODEL_CACHE_ENTRIES &&
+    !modelCache.has(cacheKey)
+  ) {
+    const now = Date.now()
+    for (const [k, v] of modelCache) {
+      if (v.expiresAt <= now) modelCache.delete(k)
+    }
+    if (modelCache.size >= MAX_MODEL_CACHE_ENTRIES) {
+      const oldest = modelCache.keys().next().value
+      if (oldest !== undefined) modelCache.delete(oldest)
+    }
+  }
   modelCache.set(cacheKey, {
     expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
     models,

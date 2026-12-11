@@ -180,12 +180,10 @@ export function NovelAICanvas({
     const to = undo ? future.current : history.current
     if (!layer || !context || !from.length) return
     to.push(context.getImageData(0, 0, layer.width, layer.height))
+    if (to.length > 8) to.shift()
     context.putImageData(from.pop()!, 0, 0)
-    strokes.current = context
-      .getImageData(0, 0, layer.width, layer.height)
-      .data.some((value, i) => i % 4 === 3 && value > 0)
-    setRevision((value) => value + 1)
     exportMask()
+    setRevision((value) => value + 1)
   }
 
   function point(event: PointerEvent<HTMLCanvasElement>) {

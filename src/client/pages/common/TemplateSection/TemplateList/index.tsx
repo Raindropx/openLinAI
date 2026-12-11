@@ -7,6 +7,7 @@ import { Button, Input, Modal, Select, Spin, message } from 'antd'
 import { hc } from 'hono/client'
 import {
   forwardRef,
+  useDeferredValue,
   useImperativeHandle,
   useMemo,
   useState,
@@ -27,6 +28,10 @@ import { RenameFolderModal } from '../TemplateItem/RenameFolderModal'
 import { TemplateItemList } from './TemplateItemList'
 
 const client = hc<AppType>('/')
+const zhCollator = new Intl.Collator('zh-CN', {
+  numeric: true,
+  sensitivity: 'base',
+})
 
 export interface TemplateListRef {
   refresh: () => void
@@ -67,6 +72,7 @@ function TemplateListComponent(
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null)
   const [isRenameModalOpen, setIsRenameModalOpen] = useState(false)
   const [searchText, setSearchText] = useState('')
+  const deferredSearchText = useDeferredValue(searchText)
   const [sortMode, setSortMode] = useState<ListSortMode>('default')
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
@@ -96,15 +102,17 @@ function TemplateListComponent(
   )
 
   const filteredTemplates = useMemo(() => {
-    const keyword = searchText.trim().toLocaleLowerCase('zh-CN')
+    const keyword = deferredSearchText.trim().toLocaleLowerCase('zh-CN')
     const matchedTemplates = keyword
-      ? imageTemplates.filter((template) =>
-          [localizeSampleTemplate(template, language).title, localizeSampleTemplate(template, language).prompt, template.folder].some((value) =>
-            String(value || '')
-              .toLocaleLowerCase('zh-CN')
-              .includes(keyword),
-          ),
-        )
+      ? imageTemplates.filter((template) => {
+          const localized = localizeSampleTemplate(template, language)
+          return [localized.title, localized.prompt, template.folder].some(
+            (value) =>
+              String(value || '')
+                .toLocaleLowerCase('zh-CN')
+                .includes(keyword),
+          )
+        })
       : imageTemplates
 
     return sortListItems(matchedTemplates, sortMode, {
@@ -115,7 +123,7 @@ function TemplateListComponent(
       },
       defaultCompare: compareTemplateOrder,
     })
-  }, [imageTemplates, searchText, sortMode, language])
+  }, [imageTemplates, deferredSearchText, sortMode, language])
 
   const folders = useMemo(
     () =>
@@ -125,7 +133,7 @@ function TemplateListComponent(
             .map((template) => template.folder)
             .filter((folder): folder is string => Boolean(folder)),
         ),
-      ).sort((a, b) => a.localeCompare(b, 'zh-CN')),
+      ).sort((a, b) => zhCollator.compare(a, b)),
     [imageTemplates],
   )
 
@@ -161,30 +169,32 @@ function TemplateListComponent(
       okType: 'danger',
       onOk: async () => {
         setBatchBusy(true)
-        let successCount = 0
-        for (const id of selectedIds) {
-          try {
-            const response = await client.api.template[':id'].$delete({
-              param: { id },
-            })
-            const result = await response.json()
-            if (result.success) successCount += 1
-          } catch {
-            // 继续处理剩余模板。
+        try {
+          const response = await client.api.template.batch.$delete({
+            json: { ids: selectedIds },
+          })
+          const result = await response.json()
+          if (!result.success) {
+            throw new Error(t(result.error || '') || t('删除失败'))
           }
-        }
-        setBatchBusy(false)
-        exitSelectionMode()
-        refresh()
-        if (successCount === selectedIds.length) {
-          message.success(t('已删除 {0} 个模板', [successCount]))
-        } else {
-          message.warning(
-            t('已删除 {0} 个模板，{1} 个删除失败', [
-              successCount,
-              selectedIds.length - successCount,
-            ]),
+          exitSelectionMode()
+          refresh()
+          if (result.count === selectedIds.length) {
+            message.success(t('已删除 {0} 个模板', [result.count]))
+          } else {
+            message.warning(
+              t('已删除 {0} 个模板，{1} 个删除失败', [
+                result.count,
+                selectedIds.length - result.count,
+              ]),
+            )
+          }
+        } catch (error) {
+          message.error(
+            error instanceof Error ? t(error.message) : t('删除失败'),
           )
+        } finally {
+          setBatchBusy(false)
         }
       },
     })
@@ -204,33 +214,32 @@ function TemplateListComponent(
     }
 
     setBatchBusy(true)
-    let successCount = 0
-    for (const id of selectedIds) {
-      try {
-        const response = await client.api.template[':id'].$put({
-          param: { id },
-          json: { folder },
-        })
-        const result = await response.json()
-        if (result.success) successCount += 1
-      } catch {
-        // 继续处理剩余模板。
+    try {
+      const response = await client.api.template['batch-move'].$put({
+        json: { ids: selectedIds, folder },
+      })
+      const result = await response.json()
+      if (!result.success) {
+        throw new Error(t(result.error || '') || t('移动失败'))
       }
-    }
-    setBatchBusy(false)
-    setMoveModalOpen(false)
-    setNewFolder('')
-    exitSelectionMode()
-    refresh()
-    if (successCount === selectedIds.length) {
-      message.success(t('已移动 {0} 个模板', [successCount]))
-    } else {
-      message.warning(
-        t('已移动 {0} 个模板，{1} 个移动失败', [
-          successCount,
-          selectedIds.length - successCount,
-        ]),
-      )
+      setMoveModalOpen(false)
+      setNewFolder('')
+      exitSelectionMode()
+      refresh()
+      if (result.count === selectedIds.length) {
+        message.success(t('已移动 {0} 个模板', [result.count]))
+      } else {
+        message.warning(
+          t('已移动 {0} 个模板，{1} 个移动失败', [
+            result.count,
+            selectedIds.length - result.count,
+          ]),
+        )
+      }
+    } catch (error) {
+      message.error(error instanceof Error ? t(error.message) : t('移动失败'))
+    } finally {
+      setBatchBusy(false)
     }
   }
 

@@ -2,18 +2,19 @@ import { zValidator } from '@hono/zod-validator'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { z } from 'zod'
-import { logger } from '../../module/utils/logger'
+import { getLogger, logger } from '../../module/utils/logger'
 
 const logApi = new Hono()
   .get(
     '/:moduleId',
     zValidator('param', z.object({ moduleId: z.string() })),
     (c) => {
+      const targetLogger = getLogger(c.req.valid('param').moduleId) ?? logger
       return streamSSE(c, async (stream) => {
         let aborted = false
 
         // 发送初始日志
-        const initialLogs = logger.getLogs(100)
+        const initialLogs = targetLogger.getLogs(100)
         for (const log of initialLogs) {
           await stream.writeSSE({
             data: log,
@@ -31,16 +32,16 @@ const logApi = new Hono()
             })
           } catch (e) {
             // 流可能已关闭
-            logger.removeListener('log', onLog)
+            targetLogger.removeListener('log', onLog)
           }
         }
 
-        logger.on('log', onLog)
+        targetLogger.on('log', onLog)
 
         // 客户端断开时清理
         stream.onAbort(() => {
           aborted = true
-          logger.removeListener('log', onLog)
+          targetLogger.removeListener('log', onLog)
         })
 
         // 保持连接，定期发送心跳
@@ -60,7 +61,8 @@ const logApi = new Hono()
     '/:moduleId',
     zValidator('param', z.object({ moduleId: z.string() })),
     (c) => {
-      logger.clearLogs()
+      const targetLogger = getLogger(c.req.valid('param').moduleId) ?? logger
+      targetLogger.clearLogs()
       return c.json({ success: true as const })
     },
   )

@@ -9,7 +9,7 @@ const templateApi = new Hono()
   // Chain route declarations so Hono preserves the route type for the client.
   .get('/', async (c) => {
     try {
-      const templates = await templateManager.getTemplates()
+      const templates = await templateManager.getTemplates(true)
       return c.json({ success: true as const, data: templates })
     } catch (error: any) {
       return c.json({ success: false as const, error: error.message }, 500)
@@ -122,6 +122,44 @@ const templateApi = new Hono()
             newFolder: result.newFolder,
           },
         })
+      } catch (error: any) {
+        return c.json({ success: false as const, error: error.message }, 500)
+      }
+    },
+  )
+  .delete(
+    '/batch',
+    zValidator(
+      'json',
+      z.object({
+        ids: z.array(z.string().min(1)).min(1).max(10000),
+      }),
+    ),
+    async (c) => {
+      try {
+        const count = await templateManager.deleteTemplates(
+          c.req.valid('json').ids,
+        )
+        return c.json({ success: true as const, count })
+      } catch (error: any) {
+        return c.json({ success: false as const, error: error.message }, 500)
+      }
+    },
+  )
+  .put(
+    '/batch-move',
+    zValidator(
+      'json',
+      z.object({
+        ids: z.array(z.string().min(1)).min(1).max(10000),
+        folder: z.string().max(100),
+      }),
+    ),
+    async (c) => {
+      try {
+        const { ids, folder } = c.req.valid('json')
+        const count = await templateManager.moveTemplates(ids, folder)
+        return c.json({ success: true as const, count })
       } catch (error: any) {
         return c.json({ success: false as const, error: error.message }, 500)
       }

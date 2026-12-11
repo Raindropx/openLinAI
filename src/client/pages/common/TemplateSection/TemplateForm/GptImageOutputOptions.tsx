@@ -1,8 +1,11 @@
-import { Alert, Button, Form, Input, InputNumber, Select } from 'antd'
+import { Alert, Button, Form, Input, InputNumber, Select, Switch } from 'antd'
 import {
+  GPT_IMAGE_GIF_DEFAULT_FRAMES,
+  GPT_IMAGE_GIF_DEFAULT_FRAME_MS,
   GPT_IMAGE_GIF_MAX_FRAMES,
   gptImageSvgRestriction,
   supportsGptImageOptions,
+  usesLaoZhangNanoBanana3,
   validateGptImageOptions,
   type GptImageOptions,
 } from '../../../../../shared/gpt-image-options'
@@ -19,6 +22,8 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
   const n = Form.useWatch('n', form) || 1
   const endpoints = useEnabledImageEndpoints()
   const endpoint = endpoints.find((item) => item.id === endpointId)
+  const nanoBanana3 =
+    endpoint && usesLaoZhangNanoBanana3(endpoint, imageCount > 0)
   const supported =
     endpoint && supportsGptImageOptions(endpoint, imageCount > 0)
   const hasOptions =
@@ -26,7 +31,7 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
   if (!supported && !hasOptions) return null
   const error =
     endpoint && validateGptImageOptions(options, endpoint, imageCount, n)
-  const format = options?.outputFormat || 'png'
+  const format = options?.outputFormat || (nanoBanana3 ? undefined : 'png')
   const svgRestriction =
     endpoint && gptImageSvgRestriction(endpoint, imageCount > 0)
 
@@ -35,14 +40,16 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
       {error && (
         <Alert className="col-span-2" type="warning" title={t(error)} />
       )}
-      {!supported ? (
+      {(!supported ||
+        (error && (nanoBanana3 || options?.transparentBackground))) && (
         <Button
           className="col-span-2"
           onClick={() => form.setFieldValue('gptImageOptions', {})}
         >
           {t('使用默认输出')}
         </Button>
-      ) : (
+      )}
+      {supported && (
         <>
           <Form.Item
             name={['gptImageOptions', 'outputFormat']}
@@ -50,21 +57,26 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
             className="mb-0!"
           >
             <Select
-              placeholder="PNG"
-              options={[
-                { value: 'png', label: 'PNG' },
-                { value: 'jpeg', label: 'JPEG' },
-                { value: 'webp', label: 'WebP' },
-                {
-                  value: 'gif',
-                  label: t('GIF 动图'),
-                },
-                {
-                  value: 'svg',
-                  label: t('SVG 矢量图'),
-                  disabled: Boolean(svgRestriction),
-                },
-              ]}
+              placeholder={nanoBanana3 ? t('模型默认') : 'PNG'}
+              allowClear={nanoBanana3}
+              options={
+                nanoBanana3
+                  ? [{ value: 'gif', label: t('GIF 动图') }]
+                  : [
+                      { value: 'png', label: 'PNG' },
+                      { value: 'jpeg', label: 'JPEG' },
+                      { value: 'webp', label: 'WebP' },
+                      {
+                        value: 'gif',
+                        label: t('GIF 动图'),
+                      },
+                      {
+                        value: 'svg',
+                        label: t('SVG 矢量图'),
+                        disabled: Boolean(svgRestriction),
+                      },
+                    ]
+              }
               onChange={(value) => {
                 if (value !== 'svg')
                   form.setFieldValue(['gptImageOptions', 'svgModel'], undefined)
@@ -82,22 +94,34 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
               }}
             />
           </Form.Item>
-          <Form.Item
-            name={['gptImageOptions', 'complexity']}
-            label={t('规划复杂度')}
-            className="mb-0!"
-          >
-            <Select
-              allowClear
-              placeholder={t('模型默认')}
-              options={[
-                { value: 'low', label: 'Low' },
-                { value: 'medium', label: 'Medium' },
-                { value: 'high', label: 'High' },
-              ]}
-            />
-          </Form.Item>
-          {svgRestriction && error !== svgRestriction && (
+          {nanoBanana3 ? (
+            <Form.Item
+              name={['gptImageOptions', 'transparentBackground']}
+              valuePropName="checked"
+              getValueFromEvent={(checked: boolean) => checked || undefined}
+              label={t('透明背景')}
+              className="mb-0!"
+            >
+              <Switch />
+            </Form.Item>
+          ) : (
+            <Form.Item
+              name={['gptImageOptions', 'complexity']}
+              label={t('规划复杂度')}
+              className="mb-0!"
+            >
+              <Select
+                allowClear
+                placeholder={t('模型默认')}
+                options={[
+                  { value: 'low', label: 'Low' },
+                  { value: 'medium', label: 'Medium' },
+                  { value: 'high', label: 'High' },
+                ]}
+              />
+            </Form.Item>
+          )}
+          {!nanoBanana3 && svgRestriction && error !== svgRestriction && (
             <div className="col-span-2 text-xs text-slate-400">
               {t(svgRestriction)}
             </div>
@@ -115,7 +139,7 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
                   min={2}
                   max={GPT_IMAGE_GIF_MAX_FRAMES}
                   precision={0}
-                  placeholder="9"
+                  placeholder={String(GPT_IMAGE_GIF_DEFAULT_FRAMES)}
                   className="w-full!"
                 />
               </Form.Item>
@@ -131,18 +155,22 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
                   max={2000}
                   step={10}
                   precision={0}
-                  placeholder="200"
+                  placeholder={String(GPT_IMAGE_GIF_DEFAULT_FRAME_MS)}
                   className="w-full!"
                 />
               </Form.Item>
               <div className="col-span-2 text-xs text-slate-400">
-                {t(
-                  '支持静态参考图。默认 9 帧、每帧 200 毫秒，帧数可设为 2–16。GIF 尺寸由模型自动选择，预览保留动画；请在提示词中描述动作和循环。',
-                )}
+                {nanoBanana3
+                  ? t(
+                      '分辨率指整张帧图，单帧裁切后会更小。默认 9 帧、每帧 200 毫秒，支持静态参考图；GIF 透明度只有全透和不透两档。',
+                    )
+                  : t(
+                      '支持静态参考图。默认 9 帧、每帧 200 毫秒，帧数可设为 2–16。GIF 尺寸由模型自动选择，预览保留动画；请在提示词中描述动作和循环。',
+                    )}
               </div>
             </>
           )}
-          {format === 'svg' && (
+          {!nanoBanana3 && format === 'svg' && (
             <div className="col-span-2">
               <Form.Item
                 name={['gptImageOptions', 'svgModel']}

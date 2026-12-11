@@ -5,6 +5,7 @@ type Resource = 'tasks' | 'templates' | 'images' | 'pending-images' | 'studio'
 const listeners = new Map<Resource, Set<() => void>>()
 let source: EventSource | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
+let hasOpenedSource = false
 const refreshAll = () => listeners.forEach((set) => set.forEach((listener) => listener()))
 export function subscribeResource(resource: Resource, listener: () => void) {
   let set = listeners.get(resource)
@@ -12,8 +13,12 @@ export function subscribeResource(resource: Resource, listener: () => void) {
   set.add(listener)
   if (timer) { clearTimeout(timer); timer = undefined }
   if (!source) {
+    hasOpenedSource = false
     source = new EventSource('/api/resources/events')
-    source.onopen = refreshAll
+    source.onopen = () => {
+      if (hasOpenedSource) refreshAll()
+      else hasOpenedSource = true
+    }
     source.addEventListener('change', (event: MessageEvent) => {
       try {
         const changes = JSON.parse(event.data) as { resource: Resource }[]
@@ -26,7 +31,7 @@ export function subscribeResource(resource: Resource, listener: () => void) {
     set?.delete(listener)
     if (!set?.size) listeners.delete(resource)
     if (!listeners.size) timer = setTimeout(() => {
-      source?.close(); source = undefined
+      source?.close(); source = undefined; hasOpenedSource = false
       document.removeEventListener('visibilitychange', onVisible)
     }, 100)
   }
@@ -52,7 +57,13 @@ export function createResourceCache<T>(resource: Resource, initialValue: T, load
           useStore.setState({ loading: !useStore.getState().loaded })
           try {
             const data = await load()
-            if (round === epoch && handled === requested) useStore.setState((state) => ({ data, loading: false, loaded: true, error: null, version: state.version + 1 }))
+            if (round === epoch && handled === requested) {
+              useStore.setState((state) =>
+                state.loaded && Object.is(state.data, data)
+                  ? { loading: false, error: null }
+                  : { data, loading: false, loaded: true, error: null, version: state.version + 1 },
+              )
+            }
           } catch (reason) {
             const error = reason instanceof Error ? reason : new Error(String(reason))
             if (round === epoch && handled === requested) useStore.setState({ loading: false, error })
@@ -76,9 +87,28 @@ export function createResourceCache<T>(resource: Resource, initialValue: T, load
   return { useCache, refresh, refreshAsync, getState: useStore.getState }
 }
 
+const etagCache = new Map<string, { etag: string; data: unknown }>()
+
 export async function resourceData<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, { ...init, cache: 'no-store' })
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const cached = method === 'GET' ? etagCache.get(url) : undefined
+  const headers = new Headers(init?.headers)
+  if (cached?.etag && !headers.has('If-None-Match')) {
+    headers.set('If-None-Match', cached.etag)
+  }
+  const response = await fetch(url, { ...init, headers, cache: 'no-store' })
+  if (response.status === 304 && cached) {
+    return cached.data as T
+  }
   const result = await response.json()
   if (!response.ok || !result.success) throw new Error(result.error || `HTTP ${response.status}`)
+  const etag = response.headers.get('etag')
+  if (method === 'GET' && etag) {
+    if (etagCache.size >= 32 && !etagCache.has(url)) {
+      const oldest = etagCache.keys().next().value
+      if (oldest !== undefined) etagCache.delete(oldest)
+    }
+    etagCache.set(url, { etag, data: result.data })
+  }
   return result.data as T
 }

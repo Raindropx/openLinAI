@@ -176,37 +176,82 @@ async function requestJson<T>(
   return data as T
 }
 
-async function verifyResources(input: CivitaiGenerateRequest, apiKey: string) {
+interface CachedVerifiedResource {
+  expiresAt: number
+  air?: string
+  modelName?: string
+  versionName?: string
+  baseModel: string
+  canGenerate?: boolean
+}
+
+const RESOURCE_CACHE_TTL_MS = 5 * 60 * 1000
+const MAX_RESOURCE_CACHE = 128
+const verifiedResourceCache = new Map<string, CachedVerifiedResource>()
+
+async function verifyResources(
+  input: CivitaiGenerateRequest,
+  apiKey: string,
+  refresh = false,
+) {
+  const site = input.site || 'com'
   const verify = async (
     resource: CivitaiResource,
   ): Promise<CivitaiResource> => {
-    const version = await requestJson<{
-      air?: string
-      modelName?: string
-      versionName?: string
-      baseModel: string
-      canGenerate?: boolean
-    }>(
-      `${civitaiSiteBaseUrl(input.site || 'com')}/api/v1/model-versions/mini/${resource.versionId}`,
-      apiKey,
-    )
+    const cacheKey = `${site}:${resource.versionId}`
+    const now = Date.now()
+    let version = refresh ? undefined : verifiedResourceCache.get(cacheKey)
+    if (!version || version.expiresAt <= now) {
+      const fetched = await requestJson<{
+        air?: string
+        modelName?: string
+        versionName?: string
+        baseModel: string
+        canGenerate?: boolean
+      }>(
+        `${civitaiSiteBaseUrl(site)}/api/v1/model-versions/mini/${resource.versionId}`,
+        apiKey,
+      )
+      version = {
+        ...fetched,
+        expiresAt: Date.now() + RESOURCE_CACHE_TTL_MS,
+      }
+      if (
+        verifiedResourceCache.size >= MAX_RESOURCE_CACHE &&
+        !verifiedResourceCache.has(cacheKey)
+      ) {
+        for (const [k, v] of verifiedResourceCache) {
+          if (v.expiresAt <= now) verifiedResourceCache.delete(k)
+        }
+        if (verifiedResourceCache.size >= MAX_RESOURCE_CACHE) {
+          const oldest = verifiedResourceCache.keys().next().value
+          if (oldest !== undefined) verifiedResourceCache.delete(oldest)
+        }
+      }
+      verifiedResourceCache.set(cacheKey, version)
+    }
     if (
       version.air !== resourceAir(resource) ||
       version.baseModel !== resource.baseModel ||
       version.canGenerate !== true
-    )
+    ) {
+      verifiedResourceCache.delete(cacheKey)
       throw new Error(
         `模型版本 ${resource.versionId} 不可在线生成或资料已变更，请重新搜索选择`,
       )
+    }
     return {
       ...resource,
       name: `${version.modelName || resource.name} · ${version.versionName || resource.versionId}`.slice(0, 300),
     }
   }
-  const model = await verify(input.model)
-  const loras = []
-  for (const lora of input.loras)
-    loras.push({ ...(await verify(lora)), strength: lora.strength })
+  const [model, ...loras] = await Promise.all([
+    verify(input.model),
+    ...input.loras.map(async (lora) => ({
+      ...(await verify(lora)),
+      strength: lora.strength,
+    })),
+  ])
   return { ...input, model, loras }
 }
 
@@ -299,12 +344,28 @@ async function downloadImage(url: string) {
   return Buffer.concat(chunks)
 }
 
+const MAX_JOB_STORES = 64
+const MAX_SETTLED_JOBS_RETAINED = 60
+
 export class CivitaiGenerationManager {
   private root = path.join(getDataDir(), 'studio', 'civitai-jobs')
   private queues = new Map<string, Promise<unknown>>()
+  private stores = new Map<string, SafeJsonStore<StoredJob>>()
   private store(id: string) {
     z.string().uuid().parse(id)
-    return new SafeJsonStore<StoredJob>(path.join(this.root, `${id}.json`))
+    let cached = this.stores.get(id)
+    if (cached) {
+      this.stores.delete(id)
+      this.stores.set(id, cached)
+      return cached
+    }
+    cached = new SafeJsonStore<StoredJob>(path.join(this.root, `${id}.json`))
+    if (this.stores.size >= MAX_JOB_STORES) {
+      const oldest = this.stores.keys().next().value
+      if (oldest !== undefined) this.stores.delete(oldest)
+    }
+    this.stores.set(id, cached)
+    return cached
   }
   private run<T>(id: string, action: () => Promise<T>): Promise<T> {
     const next = (this.queues.get(id) || Promise.resolve())
@@ -322,19 +383,31 @@ export class CivitaiGenerationManager {
     const { request: _request, seeds: _seeds, saved: _saved, ...view } = job
     return view
   }
+  private async pruneSettledJobs(sortedJobs: StoredJob[]) {
+    if (sortedJobs.length <= MAX_SETTLED_JOBS_RETAINED) return
+    const stale = sortedJobs
+      .slice(MAX_SETTLED_JOBS_RETAINED)
+      .filter((job) => job.settled && !this.queues.has(job.id))
+    for (const job of stale) {
+      this.stores.delete(job.id)
+      await fs.remove(path.join(this.root, `${job.id}.json`)).catch(() => {})
+    }
+  }
   async list() {
     await fs.ensureDir(this.root)
     const files = (await fs.readdir(this.root)).filter((file) =>
       /^[\da-f-]{36}\.json$/i.test(file),
     )
     const jobs = await Promise.all(
-      files.map((file) => this.store(file.slice(0, -5)).read()),
+      files.map((file) => this.store(file.slice(0, -5)).read(true)),
     )
-    return jobs
+    const sorted = jobs
       .filter((job): job is StoredJob => !!job)
       .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 20)
-      .map((job) => this.view(job))
+    if (sorted.length > MAX_SETTLED_JOBS_RETAINED) {
+      void this.pruneSettledJobs(sorted)
+    }
+    return sorted.slice(0, 20).map((job) => this.view(job))
   }
   async estimate(raw: CivitaiGenerateRequest) {
     const { apiKey } = await studioProviderSettings.civitai()
@@ -368,9 +441,11 @@ export class CivitaiGenerationManager {
       if (await fs.pathExists(path.join(this.root, `${id}.json`)))
         throw new Error('生成记录损坏，已停止提交以避免重复扣费')
       const { apiKey } = await studioProviderSettings.civitai()
+      // Recheck model availability before submitting a paid workflow.
       const input = await verifyResources(
         civitaiGenerateSchema.parse(raw),
         apiKey,
+        true,
       )
       const image = await referenceImage(input)
       const seed = input.seed < 0 ? randomInt(0x80000000) : input.seed

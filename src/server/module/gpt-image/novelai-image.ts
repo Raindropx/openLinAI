@@ -2,7 +2,6 @@ import { withImageGeneration } from '../../common/image-lifecycle'
 import fs from 'fs-extra'
 import JSZip from 'jszip'
 import path from 'path'
-import { PNG } from 'pngjs'
 import type {
   NovelAICharacterPrompt,
   NovelAIGenerationSnapshot,
@@ -10,14 +9,14 @@ import type {
 } from '../../../shared/studio-generation'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH, INPUT_IMAGES_API_PATH } from '../../common/static/enum'
-import { decodeImageRgba, padImageToExactDimensions, resizeImageToExactDimensions } from '../../common/static/imageProcessor'
+import { decodeImageRgba, encodeRgbaToPng, padImageToExactDimensions, resizeImageToExactDimensions } from '../../common/static/imageProcessor'
 import { taskManager } from '../../common/task-manager'
 import { TaskTemplate } from '../../common/template-manager'
 import { fetchWithTimeout } from '../utils/fetch'
 import { logger } from '../utils/logger'
 import { GptImageQuality, GptImageSize } from './enum'
 import { persistImageBuffers } from './image-files'
-import { embedPngTextMetadata, readPngGenerationText } from './generation-metadata'
+import { embedPngTextMetadata, readImageHeaderDimensions, readPngGenerationText } from './generation-metadata'
 import { makeNovelAIInpaintOpaque } from './novelai-inpaint-result'
 import { compositeFocusedInpaint, manualFocusedInpaintLayer, prepareFocusedInpaint, type FocusedInpaint } from './novelai-focused-inpaint'
 import { blurNovelAIInpaintInput } from './novelai-inpaint-input'
@@ -256,7 +255,7 @@ async function parseNovelAIImages(response: Response) {
   throw new Error(`NovelAI 返回了不支持的内容类型：${contentType || 'unknown'}`)
 }
 
-async function getReferenceImage(
+async function getReferenceImageBuffer(
   template: TaskTemplate,
   width: number,
   height: number,
@@ -273,8 +272,7 @@ async function getReferenceImage(
   }
   const source = await fs.readFile(imagePath)
   try {
-    const resized = await resizeImageToExactDimensions(source, width, height)
-    return resized.toString('base64')
+    return await resizeImageToExactDimensions(source, width, height)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     throw new Error(
@@ -305,14 +303,14 @@ async function getPreciseImage(url: string, width: number, height: number) {
   return (await padImageToExactDimensions(source, targetWidth, targetHeight)).toString('base64')
 }
 
-async function getMask(url: string, width: number, height: number) {
+async function getMaskBuffer(url: string, width: number, height: number) {
   const buffer = await getInputImage(url)
   const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
   if (!buffer.subarray(0, 8).equals(signature) || buffer.length < 24)
     throw new Error('遮罩必须为 PNG')
   if (buffer.readUInt32BE(16) !== width || buffer.readUInt32BE(20) !== height)
     throw new Error('遮罩尺寸必须与生成尺寸一致，请重新涂抹')
-  return buffer.toString('base64')
+  return buffer
 }
 
 /** Rebuild the exact source canvas and aligned raw layer from a saved generation. */
@@ -327,12 +325,10 @@ export async function manualNovelAIInpaintImage(
   const { width, height } = request
   const original = await resizeImageToExactDimensions(await getInputImage(request.referenceImageUrl), width, height)
   if (layer === 'base') {
-    const image = new PNG({ width, height })
     const rgba = await decodeImageRgba(original, width, height)
-    rgba.copy(image.data)
-    return PNG.sync.write(image)
+    return encodeRgbaToPng(rgba, width, height)
   }
-  const mask = Buffer.from(await getMask(request.maskImageUrl, width, height), 'base64')
+  const mask = await getMaskBuffer(request.maskImageUrl, width, height)
   const actualFocus = snapshot.inpaintCrop
     ? await prepareFocusedInpaint(
         original, mask, width, height, request.inpaintContextPixels ?? 128,
@@ -343,14 +339,22 @@ export async function manualNovelAIInpaintImage(
     actualFocus.left !== snapshot.inpaintCrop.left || actualFocus.top !== snapshot.inpaintCrop.top ||
     actualFocus.width !== snapshot.inpaintCrop.width || actualFocus.height !== snapshot.inpaintCrop.height))
     throw new Error('当前聚焦裁切与原始结果记录不一致，无法安全对齐图层')
-  const parsed = PNG.sync.read(raw)
+  const dims = readImageHeaderDimensions(raw.subarray(0, Math.min(raw.length, 4096)))
+  if (!dims.width || !dims.height)
+    throw new Error('无法读取上游原始结果尺寸')
   const crop = snapshot.inpaintCrop ?? { left: 0, top: 0, width, height }
   const focus: FocusedInpaint = {
-    ...crop, targetWidth: parsed.width, targetHeight: parsed.height, image: '', mask: '',
+    ...crop,
+    targetWidth: dims.width,
+    targetHeight: dims.height,
+    imageBuffer: Buffer.alloc(0),
+    maskBuffer: Buffer.alloc(0),
+    image: '',
+    mask: '',
   }
-  if (actualFocus && (parsed.width !== actualFocus.targetWidth || parsed.height !== actualFocus.targetHeight))
+  if (actualFocus && (dims.width !== actualFocus.targetWidth || dims.height !== actualFocus.targetHeight))
     throw new Error('上游原始结果尺寸与聚焦裁切记录不一致')
-  if (!actualFocus && (parsed.width !== width || parsed.height !== height))
+  if (!actualFocus && (dims.width !== width || dims.height !== height))
     throw new Error('上游原始结果尺寸与原图不一致')
   return manualFocusedInpaintLayer(raw, width, height, focus)
 }
@@ -408,31 +412,32 @@ async function runHandleNovelAIImageGeneration(options: {
     const { width, height } = advanced
       ? { width: advanced.width, height: advanced.height }
       : calculateNovelAISize(template.aspectRatio || '1:1', size)
-    const image = await getReferenceImage(template, width, height)
-    const action = advanced?.action || (image ? 'img2img' : 'generate')
-    if (action !== 'generate' && !image) throw new Error('图生图或局部重绘需要参考图')
+    const originalImage = await getReferenceImageBuffer(template, width, height)
+    const action = advanced?.action || (originalImage ? 'img2img' : 'generate')
+    if (action !== 'generate' && !originalImage) throw new Error('图生图或局部重绘需要参考图')
     if (action === 'infill' && model === 'nai-diffusion-5-curated')
       throw new Error('V5 Curated 暂无原生局部重绘，请选择 V5 Full 或 V4.5')
-    const mask = action === 'infill' && advanced?.maskImageUrl
-      ? await getMask(advanced.maskImageUrl, width, height)
+    const originalMask = action === 'infill' && advanced?.maskImageUrl
+      ? await getMaskBuffer(advanced.maskImageUrl, width, height)
       : undefined
-    if (action === 'infill' && !mask) throw new Error('局部重绘需要遮罩')
-    const originalImage = image ? Buffer.from(image, 'base64') : undefined
-    const originalMask = mask ? Buffer.from(mask, 'base64') : undefined
+    if (action === 'infill' && !originalMask) throw new Error('局部重绘需要遮罩')
     const focus = advanced?.focusedInpaint && originalImage && originalMask
       ? await prepareFocusedInpaint(
           originalImage, originalMask, width, height, advanced.inpaintContextPixels ?? 128,
           advanced.inpaintBlendMode ?? 'strict', advanced.inpaintFeatherPixels ?? 20,
         )
       : null
-    const requestMask = focus?.mask ?? mask
-    const requestImage = focus?.image ?? image
-    const inpaintImage = action === 'infill' && advanced?.inpaintBase === 'blur' && requestImage && requestMask
+    const requestMaskBuffer = focus ? focus.maskBuffer : originalMask
+    const requestImageBuffer = focus ? focus.imageBuffer : originalImage
+    const requestMask = focus ? focus.mask : originalMask?.toString('base64')
+    const inpaintImage = action === 'infill' && advanced?.inpaintBase === 'blur' && requestImageBuffer && requestMaskBuffer
       ? (await blurNovelAIInpaintInput(
-          Buffer.from(requestImage, 'base64'), Buffer.from(requestMask, 'base64'),
+          requestImageBuffer, requestMaskBuffer,
           focus?.targetWidth ?? width, focus?.targetHeight ?? height,
         )).toString('base64')
-      : requestImage
+      : focus
+        ? focus.image
+        : originalImage?.toString('base64')
     const focusedAdvanced = focus && advanced
       ? {
           ...advanced,
@@ -517,15 +522,15 @@ async function runHandleNovelAIImageGeneration(options: {
       let output = focus && originalImage && originalMask
         ? await compositeFocusedInpaint(
             originalImage,
-            makeNovelAIInpaintOpaque(buffers[0], Buffer.from(focus.mask, 'base64'), prompt),
+            await makeNovelAIInpaintOpaque(buffers[0], focus.maskBuffer, prompt),
             originalMask, width, height, focus,
             /\b(?:transparent background|has alpha|alpha transparency)\b/i.test(prompt),
             advanced?.inpaintFeatherPixels ?? 20,
             advanced?.inpaintBlendMode ?? 'strict',
             advanced?.inpaintEdgeFeatherPixels,
           )
-        : mask
-          ? makeNovelAIInpaintOpaque(buffers[0], originalMask!, prompt)
+        : originalMask
+          ? await makeNovelAIInpaintOpaque(buffers[0], originalMask, prompt)
           : buffers[0]
       if (focus) {
         for (const [key, value] of Object.entries(readPngGenerationText(buffers[0])))
@@ -544,7 +549,7 @@ async function runHandleNovelAIImageGeneration(options: {
             requestedSize: size,
             aspectRatio: template.aspectRatio || '1:1',
             quality,
-            referenceImageCount: image ? 1 : 0,
+            referenceImageCount: originalImage ? 1 : 0,
             generatedAt: new Date().toISOString(),
             novelai: snapshot,
           }

@@ -1,4 +1,5 @@
 import fs from 'fs-extra'
+import { open } from 'node:fs/promises'
 import path from 'path'
 import { v4 as uuidv4 } from 'uuid'
 import {
@@ -9,12 +10,20 @@ import {
 } from '../../shared/studio'
 import type { NovelAIGenerationSnapshot } from '../../shared/studio-generation'
 import {
-  embedPngTextMetadata,
+  buildPngTextMetadataChunks,
+  readImageHeaderDimensions,
   readPngGenerationText,
 } from '../module/gpt-image/generation-metadata'
 import { getDataDir } from './data-dir'
+import { publishResource } from './resource-events'
 import { SafeJsonStore } from './safe-json-store'
-import { GENERATED_IMAGES_DIR, INPUT_IMAGES_DIR } from './static'
+import {
+  deleteCustomThumbnails,
+  ensureCustomThumbnail,
+  GENERATED_IMAGES_DIR,
+  INPUT_IMAGES_DIR,
+  streamStaticFile,
+} from './static'
 import { GENERATED_IMAGES_API_PATH, INPUT_IMAGES_API_PATH } from './static/enum'
 import { taskManager, type Task } from './task-manager'
 
@@ -28,24 +37,76 @@ interface StudioState {
   documents: StudioDocument[]
 }
 
-export function detectStudioFormat(buffer: Buffer): StudioItem['format'] {
-  if (buffer.length > STUDIO_MAX_FILE_BYTES)
+const MAX_STUDIO_DOCUMENTS = 128
+
+function detectStudioHeaderFormat(
+  header: Buffer,
+  totalBytes: number,
+): StudioItem['format'] {
+  if (totalBytes > STUDIO_MAX_FILE_BYTES)
     throw new Error('文件不能超过 64 MiB')
-  if (buffer.length < 12) throw new Error('文件为空或格式不受支持')
+  if (totalBytes < 12 || header.length < 12)
+    throw new Error('文件为空或格式不受支持')
   if (
-    buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
   )
     return 'png'
-  if (buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255) return 'jpeg'
+  if (header[0] === 255 && header[1] === 216 && header[2] === 255) return 'jpeg'
   if (
-    buffer.toString('ascii', 0, 4) === 'RIFF' &&
-    buffer.toString('ascii', 8, 12) === 'WEBP'
+    header.toString('ascii', 0, 4) === 'RIFF' &&
+    header.toString('ascii', 8, 12) === 'WEBP'
   )
     return 'webp'
-  if (/^GIF8[79]a$/.test(buffer.toString('ascii', 0, 6))) return 'gif'
-  if (buffer.toString('ascii', 0, 4) === '8BPS' && buffer.readUInt16BE(4) === 1)
+  if (/^GIF8[79]a$/.test(header.toString('ascii', 0, 6))) return 'gif'
+  if (header.toString('ascii', 0, 4) === '8BPS' && header.readUInt16BE(4) === 1)
     return 'psd'
   throw new Error('支持 PNG、JPEG、WebP、GIF 和 PSD 文件')
+}
+
+export function detectStudioFormat(buffer: Buffer): StudioItem['format'] {
+  return detectStudioHeaderFormat(buffer.subarray(0, 12), buffer.length)
+}
+
+async function detectStudioFileFormat(
+  filePath: string,
+): Promise<StudioItem['format']> {
+  const handle = await open(filePath, 'r')
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile()) throw new Error('文件为空或格式不受支持')
+    const header = Buffer.allocUnsafe(12)
+    const { bytesRead } = await handle.read(header, 0, 12, 0)
+    return detectStudioHeaderFormat(header.subarray(0, bytesRead), stat.size)
+  } finally {
+    await handle.close()
+  }
+}
+
+async function writeChunksExclusive(filePath: string, chunks: Buffer[]) {
+  const working = [...chunks]
+  const handle = await open(filePath, 'wx')
+  try {
+    let index = 0
+    while (index < working.length) {
+      const batch = working.slice(index, index + 64)
+      const total = batch.reduce((sum, item) => sum + item.length, 0)
+      const { bytesWritten } = await handle.writev(batch)
+      if (bytesWritten === total) {
+        index += batch.length
+        continue
+      }
+      let remaining = bytesWritten
+      while (index < working.length && remaining >= working[index].length) {
+        remaining -= working[index].length
+        index += 1
+      }
+      if (index < working.length && remaining > 0) {
+        working[index] = working[index].subarray(remaining)
+      }
+    }
+  } finally {
+    await handle.close()
+  }
 }
 
 export const studioMimeType = (format: StudioItem['format']) =>
@@ -61,14 +122,20 @@ const safeName = (name: string, format: StudioItem['format']) =>
       .slice(0, 120) || '未命名'
   }.${extension(format)}`
 
-/** All file transfers and shelf mutations share one queue, including pin/empty. */
+/** All shelf mutations share one queue; immutable file reads stream outside the write lock. */
 export class StudioManager {
   private root = path.join(getDataDir(), 'studio')
   private files = path.join(this.root, 'files')
   private store = new SafeJsonStore<StudioState>(
     path.join(this.root, 'index.json'),
+    undefined,
+    'studio',
   )
   private queue: Promise<unknown> = Promise.resolve()
+
+  constructor() {
+    fs.ensureDirSync(this.files)
+  }
 
   private run<T>(operation: () => Promise<T>): Promise<T> {
     const next = this.queue.then(operation)
@@ -77,7 +144,6 @@ export class StudioManager {
   }
 
   private async read(shared = false): Promise<StudioState> {
-    await fs.ensureDir(this.files)
     const state = await this.store.read(shared)
     if (state) return state
     if (await fs.pathExists(path.join(this.root, 'index.json')))
@@ -96,22 +162,85 @@ export class StudioManager {
     return item
   }
 
-  list(shared = false) {
-    return this.run(async () => (await this.read(shared)).items)
+  async list(shared = false) {
+    return (await this.read(shared)).items
   }
 
-  file(id: string) {
-    return this.run(async () => {
-      const item = this.find(await this.read(), id)
-      return { item, buffer: await fs.readFile(this.filePath(item)) }
+  async file(id: string) {
+    const item = this.find(await this.read(true), id)
+    return { item, buffer: await fs.readFile(this.filePath(item)) }
+  }
+
+  async fileMetadata(id: string) {
+    const item = this.find(await this.read(true), id)
+    if (item.width && item.height) {
+      return { bytes: item.bytes, width: item.width, height: item.height }
+    }
+    const sourcePath = this.filePath(item)
+    const handle = await open(sourcePath, 'r').catch((error) => {
+      if (error.code === 'ENOENT') return null
+      throw error
     })
+    if (!handle) throw new Error('素材不存在，可能已被清理')
+    try {
+      const stat = await handle.stat()
+      const headerLen = Math.min(stat.size, 256 * 1024)
+      const header = Buffer.allocUnsafe(headerLen)
+      const { bytesRead } = await handle.read(header, 0, headerLen, 0)
+      const dims = readImageHeaderDimensions(header.subarray(0, bytesRead))
+      return { bytes: stat.size, ...dims }
+    } finally {
+      await handle.close()
+    }
   }
 
-  backupFile(id: string) {
+  async serveFile(
+    id: string,
+    options?: {
+      thumb?: boolean
+      headOnly?: boolean
+      ifNoneMatch?: string | null
+      signal?: AbortSignal
+    },
+  ): Promise<Response> {
+    const item = this.find(await this.read(true), id)
+    const sourcePath = this.filePath(item)
+    let targetPath = sourcePath
+    let contentType = studioMimeType(item.format)
+
+    if (options?.thumb && item.format !== 'psd' && item.format !== 'gif') {
+      if (!(await fs.pathExists(sourcePath))) {
+        throw new Error('素材不存在，可能已被清理')
+      }
+      const thumb = await ensureCustomThumbnail(
+        sourcePath,
+        'studio',
+        item.id,
+        options.signal,
+      )
+      if (thumb) {
+        targetPath = thumb.filePath
+        contentType = thumb.contentType
+      }
+    }
+
+    const response = await streamStaticFile(targetPath, {
+      contentType,
+      cacheControl: 'private, max-age=86400, immutable',
+      contentDisposition: `inline; filename*=UTF-8''${encodeURIComponent(item.name)}`,
+      headOnly: options?.headOnly,
+      ifNoneMatch: options?.ifNoneMatch,
+      extraHeaders: { 'X-Content-Type-Options': 'nosniff' },
+    })
+    if (!response) throw new Error('素材不存在，可能已被清理')
+    return response
+  }
+
+  backupFile(id: string, cachedFilesRoot?: string) {
     return this.run(async () => {
-      const item = this.find(await this.read(), id)
+      const item = this.find(await this.read(true), id)
       const filePath = this.filePath(item)
-      const root = await fs.realpath(this.files)
+      const root = cachedFilesRoot ?? (await fs.realpath(this.files))
       const resolved = await fs.realpath(filePath)
       if (!resolved.startsWith(`${root}${path.sep}`))
         throw new Error('备份图片地址无效')
@@ -121,26 +250,54 @@ export class StudioManager {
 
   /** Import dependency files byte-for-byte; metadata must not rewrite the backup. */
   restoreBackupItems(
-    entries: Array<{ item: StudioItem; buffer?: Buffer; sourcePath?: string }>,
+    entries: Array<{
+      item: StudioItem
+      buffer?: Buffer
+      sourcePath?: string
+      moveSource?: boolean
+    }>,
   ) {
     return this.run(async () => {
+      await fs.ensureDir(this.files)
       const state = await this.read()
+      const existingIds = new Set(state.items.map((existing) => existing.id))
       const written: string[] = []
       try {
-        for (const { item, buffer: supplied, sourcePath } of entries) {
-          const buffer = supplied ?? (await fs.readFile(sourcePath!))
-          if (state.items.some((existing) => existing.id === item.id))
+        for (const { item, buffer: supplied, sourcePath, moveSource } of entries) {
+          if (existingIds.has(item.id))
             throw new Error('恢复素材编号冲突，请重试')
-          if (detectStudioFormat(buffer) !== item.format)
+          const detected = sourcePath
+            ? await detectStudioFileFormat(sourcePath)
+            : detectStudioFormat(supplied!)
+          if (detected !== item.format)
             throw new Error('备份素材格式不匹配')
           const destination = this.filePath(item)
-          if (sourcePath)
-            await fs.copyFile(
-              sourcePath,
-              destination,
-              fs.constants.COPYFILE_EXCL,
-            )
-          else await fs.writeFile(destination, buffer, { flag: 'wx' })
+          if (sourcePath) {
+            if (moveSource) {
+              if (await fs.pathExists(destination)) {
+                throw new Error('恢复素材文件冲突，请重试')
+              }
+              try {
+                await fs.rename(sourcePath, destination)
+              } catch (err: any) {
+                if (err?.code !== 'EXDEV') throw err
+                await fs.copyFile(
+                  sourcePath,
+                  destination,
+                  fs.constants.COPYFILE_EXCL,
+                )
+              }
+            } else {
+              await fs.copyFile(
+                sourcePath,
+                destination,
+                fs.constants.COPYFILE_EXCL,
+              )
+            }
+          } else {
+            await fs.writeFile(destination, supplied!, { flag: 'wx' })
+          }
+          existingIds.add(item.id)
           written.push(destination)
           state.items.push(item)
         }
@@ -159,7 +316,10 @@ export class StudioManager {
       const removed = state.items.filter((item) => ids.has(item.id))
       state.items = state.items.filter((item) => !ids.has(item.id))
       await this.store.write(state)
-      for (const item of removed) await fs.unlink(this.filePath(item))
+      for (const item of removed) {
+        await fs.unlink(this.filePath(item)).catch(() => {})
+        await deleteCustomThumbnails('studio', item.id)
+      }
     })
   }
 
@@ -169,18 +329,27 @@ export class StudioManager {
     name: string,
     provenance: StudioProvenance,
   ) {
+    await fs.ensureDir(this.files)
     const format = detectStudioFormat(buffer)
+    const dims =
+      format === 'psd'
+        ? {}
+        : readImageHeaderDimensions(
+            buffer.subarray(0, Math.min(buffer.length, 256 * 1024)),
+          )
     const item: StudioItem = {
       id: uuidv4(),
       name: safeName(name, format),
       format,
       bytes: buffer.length,
+      ...dims,
       createdAt: Date.now(),
       pinned: false,
       provenance,
     }
+    const targetPath = this.filePath(item)
     if (format === 'png') {
-      buffer = embedPngTextMetadata(
+      const chunks = buildPngTextMetadataChunks(
         buffer,
         'openLinAIStudio',
         JSON.stringify({
@@ -190,14 +359,16 @@ export class StudioManager {
           provenance,
         }),
       )
-      item.bytes = buffer.length
+      item.bytes = chunks.reduce((sum, chunk) => sum + chunk.length, 0)
+      await writeChunksExclusive(targetPath, chunks)
+    } else {
+      await fs.writeFile(targetPath, buffer, { flag: 'wx' })
     }
-    await fs.writeFile(this.filePath(item), buffer, { flag: 'wx' })
     state.items.unshift(item)
     try {
       await this.store.write(state)
     } catch (error) {
-      await fs.unlink(this.filePath(item)).catch(() => {})
+      await fs.unlink(targetPath).catch(() => {})
       throw error
     }
     return item
@@ -369,6 +540,12 @@ export class StudioManager {
       // Source snapshots have no file dependency: clearing the shelf must not
       // remove the provenance of a document still open in Photopea.
       state.documents.push(document)
+      if (state.documents.length > MAX_STUDIO_DOCUMENTS) {
+        state.documents.splice(
+          0,
+          state.documents.length - MAX_STUDIO_DOCUMENTS,
+        )
+      }
       await this.store.write(state)
       return document
     })
@@ -402,6 +579,9 @@ export class StudioManager {
             removed.add(item.id)
           else failure = error
         }
+        if (removed.has(item.id)) {
+          await deleteCustomThumbnails('studio', item.id)
+        }
       }
       state.items = state.items.filter((item) => !removed.has(item.id))
       await this.store.write(state)
@@ -412,7 +592,7 @@ export class StudioManager {
 
   reference(id: string) {
     return this.run(async () => {
-      const item = this.find(await this.read(), id)
+      const item = this.find(await this.read(true), id)
       if (item.format === 'psd')
         throw new Error('请先从 Photopea 保存 PNG 成图，再作为参考图使用')
       const filename = `studio-${uuidv4()}.${extension(item.format)}`
@@ -420,6 +600,7 @@ export class StudioManager {
         this.filePath(item),
         path.join(INPUT_IMAGES_DIR, filename),
       )
+      publishResource('images')
       return { url: `${INPUT_IMAGES_API_PATH}/${filename}` }
     })
   }

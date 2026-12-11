@@ -1,4 +1,5 @@
 import fs from 'fs-extra'
+import { openAsBlob } from 'node:fs'
 import path from 'path'
 import {
   gptImageRequestParams,
@@ -8,12 +9,21 @@ import {
 import {
   getLaoZhangImageFamily,
   isLaoZhangBaseURL,
+  LAOZHANG_NANO_BANANA_3,
   normalizeLaoZhangModel,
 } from '../../../shared/laozhang'
 import type { GptImageEndpoint } from '../../common/config'
 import { fetchWithTimeout } from '../utils/fetch'
 import type { GptImageQuality, GptImageSize } from './enum'
-import { getImageMimeType, readImageAsDataUrl } from './image-files'
+import { decodeImageBase64, getImageMimeType, readImageAsDataUrl } from './image-files'
+import { buildNanoBananaGifPrompt, encodeNanoBananaGif } from './nano-banana-gif'
+
+async function readFileAsBlob(filename: string, mimeType: string): Promise<Blob> {
+  if (typeof openAsBlob === 'function') {
+    return openAsBlob(filename, { type: mimeType })
+  }
+  return new Blob([new Uint8Array(await fs.readFile(filename))], { type: mimeType })
+}
 
 export interface LaoZhangImageRequestOptions {
   baseURL: string
@@ -134,6 +144,7 @@ export async function buildLaoZhangImageRequest(
     },
   })
   if (family === 'gemini') {
+    const nanoBanana3 = model === LAOZHANG_NANO_BANANA_3
     const standard = model === 'gemini-2.5-flash-image'
     const lite = model === 'gemini-3.1-flash-lite-image'
     if ((standard || lite) && options.size !== '1k')
@@ -155,7 +166,7 @@ export async function buildLaoZhangImageRequest(
       '9:16',
       '16:9',
       '21:9',
-      ...(model === 'gemini-3.1-flash-image'
+      ...(model === 'gemini-3.1-flash-image' || nanoBanana3
         ? ['1:4', '4:1', '1:8', '8:1']
         : []),
     ]
@@ -168,7 +179,12 @@ export async function buildLaoZhangImageRequest(
       )[options.aspectRatio] || options.aspectRatio
     if (ratio !== 'auto' && !supportedRatios.includes(ratio))
       throw new Error(`该 Nano Banana 模型不支持比例 ${ratio}`)
-    const parts: unknown[] = [{ text: options.prompt }]
+    const output = options.gptImageOptions
+    const prompt =
+      nanoBanana3 && output?.outputFormat === 'gif'
+        ? buildNanoBananaGifPrompt(options.prompt, output)
+        : options.prompt
+    const parts: unknown[] = [{ text: prompt }]
     for (const filename of options.imagePaths)
       parts.push({
         inlineData: {
@@ -185,6 +201,9 @@ export async function buildLaoZhangImageRequest(
           imageConfig: {
             ...(ratio !== 'auto' ? { aspectRatio: ratio } : {}),
             ...(!standard ? { imageSize: options.size.toUpperCase() } : {}),
+            ...(nanoBanana3 && output?.transparentBackground
+              ? { background: 'transparent' }
+              : {}),
           },
         },
       },
@@ -251,9 +270,7 @@ export async function buildLaoZhangImageRequest(
     for (const filename of options.imagePaths)
       form.append(
         options.imagePaths.length === 1 ? 'image' : 'image[]',
-        new Blob([new Uint8Array(await fs.readFile(filename))], {
-          type: getImageMimeType(filename),
-        }),
+        await readFileAsBlob(filename, getImageMimeType(filename)),
         path.basename(filename),
       )
     return {
@@ -303,9 +320,7 @@ export async function buildLaoZhangImageRequest(
   for (const filename of options.imagePaths)
     form.append(
       options.imagePaths.length === 1 ? 'image' : 'image[]',
-      new Blob([new Uint8Array(await fs.readFile(filename))], {
-        type: getImageMimeType(filename),
-      }),
+      await readFileAsBlob(filename, getImageMimeType(filename)),
       path.basename(filename),
     )
   return {
@@ -314,18 +329,25 @@ export async function buildLaoZhangImageRequest(
   }
 }
 
-/** Normalize the two documented image response formats without treating text as images. */
-export function extractLaoZhangImages(payload: any): string[] {
-  const urls: string[] = []
+export type LaoZhangExtractedImage =
+  | { kind: 'buffer'; buffer: Buffer; mimeHint: string | null }
+  | { kind: 'url'; url: string }
+
+/** Normalize the two documented image response formats without re-concatenating multi-MB base64 strings. */
+export function extractLaoZhangImages(payload: any): LaoZhangExtractedImage[] {
+  const items: LaoZhangExtractedImage[] = []
   for (const item of Array.isArray(payload?.data) ? payload.data : []) {
-    if (typeof item?.b64_json === 'string' && item.b64_json.trim())
-      urls.push(
-        item.b64_json.trim().startsWith('data:')
-          ? item.b64_json.trim()
-          : `data:image/png;base64,${item.b64_json}`,
-      )
-    else if (typeof item?.url === 'string' && /^https?:\/\//.test(item.url))
-      urls.push(item.url)
+    if (typeof item?.b64_json === 'string' && item.b64_json.trim()) {
+      const raw = item.b64_json
+      item.b64_json = undefined
+      items.push({
+        kind: 'buffer',
+        buffer: decodeImageBase64(raw),
+        mimeHint: 'image/png',
+      })
+    } else if (typeof item?.url === 'string' && /^https?:\/\//.test(item.url)) {
+      items.push({ kind: 'url', url: item.url })
+    }
   }
   for (const candidate of Array.isArray(payload?.candidates)
     ? payload.candidates
@@ -334,11 +356,18 @@ export function extractLaoZhangImages(payload: any): string[] {
       if (part.thought === true) continue
       const inline = part.inlineData || part.inline_data
       const mime = inline?.mimeType || inline?.mime_type
-      if (typeof inline?.data === 'string' && /^image\//.test(mime || ''))
-        urls.push(`data:${mime};base64,${inline.data}`)
+      if (typeof inline?.data === 'string' && /^image\//.test(mime || '')) {
+        const raw = inline.data
+        inline.data = undefined
+        items.push({
+          kind: 'buffer',
+          buffer: decodeImageBase64(raw),
+          mimeHint: mime,
+        })
+      }
     }
   }
-  return urls
+  return items
 }
 
 export async function generateLaoZhangImage(
@@ -365,6 +394,23 @@ export async function generateLaoZhangImage(
   const urls = extractLaoZhangImages(payload)
   if (!urls.length)
     throw new Error('老张未返回图片，请检查调用日志；重试会提交新的付费请求')
+  if (
+    normalizeLaoZhangModel(options.model) === LAOZHANG_NANO_BANANA_3 &&
+    options.gptImageOptions?.outputFormat === 'gif'
+  ) {
+    const [sheet] = urls
+    if (
+      urls.length !== 1 ||
+      sheet.kind !== 'buffer' ||
+      !/^image\/(png|jpeg)$/.test(sheet.mimeHint || '')
+    )
+      throw new Error('Nano Banana 3 未返回单张 PNG 或 JPEG 帧图，无法合成 GIF')
+    const buffer = await encodeNanoBananaGif(
+      sheet.buffer,
+      options.gptImageOptions,
+    )
+    return [{ kind: 'buffer' as const, buffer, mimeHint: 'image/gif' }]
+  }
   return urls
 }
 

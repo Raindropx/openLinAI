@@ -474,7 +474,7 @@ const gptImageApi = new Hono()
           400,
         )
       }
-      const templates = await templateManager.getTemplates()
+      const templates = await templateManager.getTemplates(true)
       const storedTemplate = templates.find((t) => t.id === templateId)
       const template = storedTemplate && {
         ...storedTemplate,

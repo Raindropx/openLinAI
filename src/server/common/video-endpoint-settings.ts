@@ -18,11 +18,11 @@ export class VideoEndpointSettings {
     this.filePath = path.join(root, 'video-endpoints.json')
     this.store = new SafeJsonStore(this.filePath)
   }
-  async read() {
-    return (await this.store.read()) || []
+  async read(shared = false) {
+    return (await this.store.read(shared)) || []
   }
   async publicSettings() {
-    return (await this.read()).map(({ apiKey, ...endpoint }) => ({
+    return (await this.read(true)).map(({ apiKey, ...endpoint }) => ({
       ...endpoint,
       apiKeyConfigured: Boolean(apiKey),
       keyHint: apiKey
@@ -68,22 +68,23 @@ export class VideoEndpointSettings {
       return previous
         ? saved.map((endpoint) => (endpoint.id === next.id ? next : endpoint))
         : [...saved, next]
-    })
+    }, { copyOnWrite: true })
     return this.publicSettings()
   }
   async remove(id: string, inUse = new Set<string>()) {
     if (inUse.has(id))
       throw new Error('端点仍有关联视频任务，请先停用端点或删除相关任务')
     await fs.ensureDir(path.dirname(this.filePath))
-    await this.store.mutate((saved) =>
-      saved.filter((endpoint) => endpoint.id !== id),
+    await this.store.mutate(
+      (saved) => saved.filter((endpoint) => endpoint.id !== id),
+      { copyOnWrite: true },
     )
     return this.publicSettings()
   }
   async mediaHosts() {
     return [
       ...new Set(
-        (await this.read()).flatMap((endpoint) => [
+        (await this.read(true)).flatMap((endpoint) => [
           new URL(endpoint.baseURL).hostname,
           ...endpoint.mediaHosts,
         ]),

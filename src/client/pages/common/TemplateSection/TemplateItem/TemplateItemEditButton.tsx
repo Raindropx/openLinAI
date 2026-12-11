@@ -19,10 +19,17 @@ interface TemplateEditButtonProps {
   template: TaskTemplate
 }
 
-export function TemplateEditButton({ template }: TemplateEditButtonProps) {
+function TemplateEditDialog({
+  template,
+  open,
+  onClose,
+}: {
+  template: TaskTemplate
+  open: boolean
+  onClose: () => void
+}) {
   useAppLanguage()
 
-  const [open, setOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [imageUrls, setImageUrls] = useState<string[]>([])
   const [uploadingCount, setUploadingCount] = useState(0)
@@ -30,10 +37,6 @@ export function TemplateEditButton({ template }: TemplateEditButtonProps) {
   const { refresh } = useTemplates({ manual: true })
   const endpoints = useEnabledImageEndpoints()
   const { gptImageSettings } = useLocalSetting()
-
-  const handleOpen = () => {
-    setOpen(true)
-  }
 
   const handleOpenChange = (visible: boolean) => {
     if (!visible) return
@@ -57,7 +60,7 @@ export function TemplateEditButton({ template }: TemplateEditButtonProps) {
   }
 
   const handleClose = () => {
-    setOpen(false)
+    onClose()
     form.resetFields()
   }
 
@@ -79,7 +82,7 @@ export function TemplateEditButton({ template }: TemplateEditButtonProps) {
       } else {
         message.error(t(json.error || '') || t('更新失败'))
       }
-    } catch (error) {
+    } catch {
       message.error(t('请求失败'))
     } finally {
       setSubmitting(false)
@@ -117,65 +120,83 @@ export function TemplateEditButton({ template }: TemplateEditButtonProps) {
   }
 
   return (
+    <Modal
+      title={t('编辑模板')}
+      open={open}
+      onCancel={handleClose}
+      afterOpenChange={handleOpenChange}
+      footer={() => (
+        <div className="flex justify-between">
+          <Button
+            key="saveAs"
+            onClick={handleSaveAs}
+            loading={submitting}
+            disabled={uploadingCount > 0}
+          >
+            {t('另存')}
+          </Button>
+          <div className="flex gap-4">
+            <Button key="cancel" onClick={handleClose}>
+              {t('取消')}
+            </Button>
+            <Button
+              key="submit"
+              type="primary"
+              onClick={() => form.submit()}
+              loading={submitting}
+              disabled={uploadingCount > 0}
+            >
+              {t('保存')}
+            </Button>
+          </div>
+        </div>
+      )}
+      destroyOnHidden
+      width={600}
+    >
+      <Form
+        form={form}
+        layout="vertical"
+        onFinish={handleFinish}
+        className="mt-4"
+      >
+        <TemplateFormFields
+          form={form}
+          imageUrls={imageUrls}
+          setImageUrls={setImageUrls}
+          setUploadingCount={setUploadingCount}
+        />
+      </Form>
+    </Modal>
+  )
+}
+
+export function TemplateEditButton({ template }: TemplateEditButtonProps) {
+  useAppLanguage()
+
+  const [open, setOpen] = useState(false)
+  const [everOpened, setEverOpened] = useState(false)
+
+  return (
     <>
       <Tooltip title={t('编辑模板')}>
         <Button
           type="text"
           icon={<EditOutlined />}
-          onClick={handleOpen}
+          onClick={() => {
+            setEverOpened(true)
+            setOpen(true)
+          }}
           className="hover:text-blue-600!"
         />
       </Tooltip>
-      <Modal
-        title={t('编辑模板')}
-        open={open}
-        onCancel={handleClose}
-        afterOpenChange={handleOpenChange}
-        footer={() => {
-          return (
-            <div className="flex justify-between">
-              <Button
-                key="saveAs"
-                onClick={handleSaveAs}
-                loading={submitting}
-                disabled={uploadingCount > 0}
-              >
-                {t('另存')}
-              </Button>
-              <div className="flex gap-4">
-                <Button key="cancel" onClick={handleClose}>
-                  {t('取消')}
-                </Button>
-                <Button
-                  key="submit"
-                  type="primary"
-                  onClick={() => form.submit()}
-                  loading={submitting}
-                  disabled={uploadingCount > 0}
-                >
-                  {t('保存')}
-                </Button>
-              </div>
-            </div>
-          )
-        }}
-        destroyOnHidden
-        width={600}
-      >
-        <Form
-          form={form}
-          layout="vertical"
-          onFinish={handleFinish}
-          className="mt-4"
-        >
-          <TemplateFormFields
-            form={form}
-            imageUrls={imageUrls}
-            setImageUrls={setImageUrls}
-            setUploadingCount={setUploadingCount}
-          />
-        </Form>
-      </Modal>
+      {everOpened && (
+        <TemplateEditDialog
+          template={template}
+          open={open}
+          onClose={() => setOpen(false)}
+        />
+      )}
     </>
   )
 }

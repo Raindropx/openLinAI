@@ -245,10 +245,16 @@ async function requestVeniceGeneration(options: {
   if (!Array.isArray(data.images) || data.images.length === 0) {
     throw new Error('Venice 未返回图片数据')
   }
-  return data.images.map((image) => {
-    const base64 = image.includes(',') ? image.slice(image.indexOf(',') + 1) : image
-    return Buffer.from(base64, 'base64')
-  })
+  const buffers: Buffer[] = []
+  for (let i = 0; i < data.images.length; i += 1) {
+    const image = data.images[i]
+    data.images[i] = ''
+    const base64 = image.includes(',')
+      ? image.slice(image.indexOf(',') + 1)
+      : image
+    buffers.push(Buffer.from(base64, 'base64'))
+  }
+  return buffers
 }
 
 async function requestVeniceEdit(options: {

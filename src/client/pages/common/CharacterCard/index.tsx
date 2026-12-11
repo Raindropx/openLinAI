@@ -23,7 +23,7 @@ import {
   Upload,
 } from 'antd'
 import { hc } from 'hono/client'
-import { useRef, useState, type ChangeEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import type { AppType } from '../../../../server'
 import type {
   CharacterCardFormat,
@@ -98,6 +98,21 @@ export function CharacterCardPage() {
   } = useCharacterCards()
 
   const [imageUrls, setImageUrls] = useState<string[]>([])
+  const prevBlobUrlsRef = useRef<string[]>([])
+  useEffect(() => {
+    const activeSet = new Set(imageUrls)
+    for (const url of prevBlobUrlsRef.current) {
+      if (!activeSet.has(url)) URL.revokeObjectURL(url)
+    }
+    prevBlobUrlsRef.current = imageUrls.filter((url) => url.startsWith('blob:'))
+  }, [imageUrls])
+  useEffect(() => {
+    return () => {
+      for (const url of prevBlobUrlsRef.current) {
+        URL.revokeObjectURL(url)
+      }
+    }
+  }, [])
   const [uploadingCount, setUploadingCount] = useState(0)
   const [loading, setLoading] = useState(false)
   const [generateModalOpen, setGenerateModalOpen] = useState(false)

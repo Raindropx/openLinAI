@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Spin } from 'antd'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Route, Routes, useLocation } from 'react-router-dom'
 import pkg from '../../package.json'
 import { usePopupTouchScrollGuard } from './hooks/usePopupTouchScrollGuard'
@@ -9,10 +10,19 @@ import {
   MobileTopBar,
 } from './pages/common/MobileNavigation'
 import { openNotificationModal } from './pages/common/Notification'
-import { StudioPage } from './pages/common/Studio'
 import { appRoutes } from './routes'
 import { useGlobalStore } from './store/global'
 import { AppThemeProvider } from './theme'
+
+const StudioPage = lazy(() =>
+  import('./pages/common/Studio').then((m) => ({ default: m.StudioPage })),
+)
+
+const routeFallback = (
+  <div className="flex h-full min-h-[240px] items-center justify-center">
+    <Spin />
+  </div>
+)
 
 function App() {
   usePopupTouchScrollGuard()
@@ -58,18 +68,22 @@ function App() {
                   height: '100%',
                 }}
               >
-                <StudioPage active={studioActive} />
+                <Suspense fallback={routeFallback}>
+                  <StudioPage active={studioActive} />
+                </Suspense>
               </div>
             )}
-            <Routes>
-              {appRoutes.map((route) => (
-                <Route
-                  key={route.key}
-                  path={route.path}
-                  element={route.element}
-                />
-              ))}
-            </Routes>
+            <Suspense fallback={routeFallback}>
+              <Routes>
+                {appRoutes.map((route) => (
+                  <Route
+                    key={route.key}
+                    path={route.path}
+                    element={route.element}
+                  />
+                ))}
+              </Routes>
+            </Suspense>
           </main>
           <MobileBottomNavigation />
         </MobilePullBalance>

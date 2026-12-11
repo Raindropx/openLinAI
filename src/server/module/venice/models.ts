@@ -60,6 +60,7 @@ interface ModelCacheEntry {
 }
 
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000
+const MAX_MODEL_CACHE_ENTRIES = 32
 const modelCache = new Map<string, ModelCacheEntry>()
 
 export function normalizeVeniceBaseURL(baseURL: string) {
@@ -110,6 +111,19 @@ export async function listVeniceModels(options: {
           typeof model?.id === 'string' && model.model_spec?.offline !== true,
       )
     : []
+  if (
+    modelCache.size >= MAX_MODEL_CACHE_ENTRIES &&
+    !modelCache.has(cacheKey)
+  ) {
+    const now = Date.now()
+    for (const [k, v] of modelCache) {
+      if (v.expiresAt <= now) modelCache.delete(k)
+    }
+    if (modelCache.size >= MAX_MODEL_CACHE_ENTRIES) {
+      const oldest = modelCache.keys().next().value
+      if (oldest !== undefined) modelCache.delete(oldest)
+    }
+  }
   modelCache.set(cacheKey, {
     expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
     models,

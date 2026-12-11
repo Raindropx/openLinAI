@@ -2,7 +2,6 @@ import fs from 'fs-extra'
 import JSZip from 'jszip'
 import crypto from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -28,6 +27,7 @@ import {
   saveRestoredImageEndpoints,
   type GptImageEndpoint,
 } from './config'
+import { getDataDir } from './data-dir'
 import { GENERATED_IMAGES_DIR, INPUT_IMAGES_DIR } from './static'
 import { GENERATED_IMAGES_API_PATH, INPUT_IMAGES_API_PATH } from './static/enum'
 import { studioManager } from './studio-manager'
@@ -133,6 +133,7 @@ function buildTaskBackup(
 ): Promise<ZipDownloadEntry[]> {
   return exclusive(async () => {
     const { tasks, folders } = await taskManager.getBackupSnapshot(true)
+    const taskIdSet = new Set(tasks.map((task) => task.id))
     const backup: TaskBackup = {
       format: 'openlinai.task-list-backup',
       version: 1,
@@ -140,9 +141,7 @@ function buildTaskBackup(
       tasks: taskBackupSchema.shape.tasks.parse(tasks),
       folders,
       endpoints: JSON.parse(JSON.stringify(getConfig().endpoints)),
-      downloadedTaskIds: downloadedTaskIds.filter((id) =>
-        tasks.some((task) => task.id === id),
-      ),
+      downloadedTaskIds: downloadedTaskIds.filter((id) => taskIdSet.has(id)),
       assets: [],
       studioItems: [],
     }
@@ -162,16 +161,14 @@ function buildTaskBackup(
     }
     collect(tasks)
     const studioItems = await studioManager.list(true)
+    const studioById = new Map(studioItems.map((item) => [item.id, item]))
     for (const task of tasks) {
-      if (
-        task.studioItemId &&
-        studioItems.some((item) => item.id === task.studioItemId)
-      )
+      if (task.studioItemId && studioById.has(task.studioItemId))
         requiredStudioIds.add(task.studioItemId)
     }
     // Studio reference chains can point to earlier shelf items.
     for (const id of requiredStudioIds) {
-      const item = studioItems.find((entry) => entry.id === id)
+      const item = studioById.get(id)
       if (!item) throw new Error('任务引用的素材已丢失，无法创建完整备份')
       backup.studioItems.push(
         taskBackupSchema.shape.studioItems.element.parse(item),
@@ -182,13 +179,25 @@ function buildTaskBackup(
 
     const entries: ZipDownloadEntry[] = []
     const packedPaths = new Set<string>()
+    const realRoots = new Map<string, string>()
+    const resolveRealRoot = async (dir: string) => {
+      let resolved = realRoots.get(dir)
+      if (!resolved) {
+        resolved = await fs.realpath(dir)
+        realRoots.set(dir, resolved)
+      }
+      return resolved
+    }
+    const studioFilesDir = path.join(getDataDir(), 'studio', 'files')
+    let studioFilesRoot: string | undefined
+
     let expandedBytes = 0
     for (const url of urls) {
       const location = imageLocation(url)
       let filePath: string
       let extension: string
       if (location) {
-        const root = await fs.realpath(location.directory)
+        const root = await resolveRealRoot(location.directory)
         const file = await fs
           .realpath(path.join(location.directory, location.filename))
           .catch(() => {
@@ -204,7 +213,10 @@ function buildTaskBackup(
       } else {
         const id = studioIdFromUrl(url)
         if (!id) throw new Error('任务包含不支持的图片地址，无法创建完整备份')
-        const file = await studioManager.backupFile(id)
+        if (!studioFilesRoot) {
+          studioFilesRoot = await resolveRealRoot(studioFilesDir)
+        }
+        const file = await studioManager.backupFile(id, studioFilesRoot)
         filePath = file.filePath
         extension = file.item.format === 'jpeg' ? 'jpg' : file.item.format
       }
@@ -381,19 +393,23 @@ function mergeEndpoints(endpoints: GptImageEndpoint[]) {
     const { id, name, balanceAccessTokenConfigured, ...settings } = endpoint
     return JSON.stringify(ordered(settings))
   }
+  const bySignature = new Map<string, GptImageEndpoint>()
+  for (const existing of current) bySignature.set(signature(existing), existing)
+
+  const names = new Set(current.map((item) => item.name))
   for (const endpoint of endpoints) {
-    const existing = [...current, ...added].find(
-      (item) => signature(item) === signature(endpoint),
-    )
+    const sig = signature(endpoint)
+    const existing = bySignature.get(sig)
     if (existing) {
       map.set(endpoint.id, existing.id)
       continue
     }
     const imported = { ...endpoint, id: uuidv4() }
-    const names = new Set([...current, ...added].map((item) => item.name))
     let suffix = 2
     while (names.has(imported.name))
       imported.name = `${endpoint.name} (${suffix++})`
+    names.add(imported.name)
+    bySignature.set(sig, imported)
     map.set(endpoint.id, imported.id)
     added.push(imported)
   }
@@ -477,25 +493,34 @@ async function applyTaskBackup(
     studio: new Map(backup.studioItems.map((item) => [item.id, uuidv4()])),
   }
   const folders: TaskFolder[] = []
-  const currentFolders = await taskManager.getFolders()
+  const currentFolders = await taskManager.getFolders(true)
+  const currentFolderByLowerName = new Map(
+    currentFolders.map((item) => [item.name.toLocaleLowerCase(), item]),
+  )
   for (const folder of backup.folders) {
-    const existing = currentFolders.find(
-      (item) =>
-        item.name.toLocaleLowerCase() === folder.name.toLocaleLowerCase(),
+    const existing = currentFolderByLowerName.get(
+      folder.name.toLocaleLowerCase(),
     )
     const id = existing?.id || uuidv4()
     maps.folder.set(folder.id, id)
     if (!existing) folders.push({ ...folder, id })
   }
   const urls = new Map<string, string>()
-  const files: Array<{ path: string } & RestoredAssetSource> = []
+  const remainingUses = new Map<string, number>()
+  const addUse = (assetPath: string) => {
+    remainingUses.set(assetPath, (remainingUses.get(assetPath) ?? 0) + 1)
+  }
+
+  const files: Array<{ path: string; assetPath: string } & RestoredAssetSource> = []
   for (const asset of backup.assets) {
     const location = imageLocation(asset.url)
     if (location) {
       const filename = `restored-${uuidv4()}${path.extname(asset.path)}`
       urls.set(asset.url, `${location.prefix}/${filename}`)
+      addUse(asset.path)
       files.push({
         path: path.join(location.directory, filename),
+        assetPath: asset.path,
         ...sources.get(asset.path)!,
       })
     } else {
@@ -545,33 +570,64 @@ async function applyTaskBackup(
     if (task.imageBilling?.status === 'pending')
       task.imageBilling.status = 'unavailable'
   }
-  const studioEntries = items.map((item) => {
-    const asset = backup.assets.find(
-      (asset) => asset.url === studioFileUrl(item.id),
-    )!
+  const assetByUrl = new Map(backup.assets.map((asset) => [asset.url, asset]))
+  const studioPlans = items.map((item) => {
+    const asset = assetByUrl.get(studioFileUrl(item.id))!
+    addUse(asset.path)
     item.id = maps.studio.get(item.id)!
-    return { item, ...sources.get(asset.path)! }
+    return { item, assetPath: asset.path, ...sources.get(asset.path)! }
   })
+  const consumeMoveFlag = (assetPath: string, hasSourcePath: boolean) => {
+    const left = (remainingUses.get(assetPath) ?? 1) - 1
+    remainingUses.set(assetPath, left)
+    return hasSourcePath && left <= 0
+  }
+
   const written: string[] = []
   let studioWritten = false
   let addedEndpointIds = new Set<string>()
   try {
     // All ZIP/schema/path/hash/reference validation has finished before writing.
     for (const file of files) {
-      if (file.sourcePath)
-        await fs.copyFile(
-          file.sourcePath,
-          file.path,
-          fs.constants.COPYFILE_EXCL,
-        )
-      else await fs.writeFile(file.path, file.buffer!, { flag: 'wx' })
+      if (file.sourcePath) {
+        const canMove = consumeMoveFlag(file.assetPath, true)
+        if (canMove) {
+          if (await fs.pathExists(file.path)) {
+            throw new Error('恢复图片文件冲突，请重试')
+          }
+          try {
+            await fs.rename(file.sourcePath, file.path)
+          } catch (err: any) {
+            if (err?.code !== 'EXDEV') throw err
+            await fs.copyFile(
+              file.sourcePath,
+              file.path,
+              fs.constants.COPYFILE_EXCL,
+            )
+          }
+        } else {
+          await fs.copyFile(
+            file.sourcePath,
+            file.path,
+            fs.constants.COPYFILE_EXCL,
+          )
+        }
+      } else {
+        await fs.writeFile(file.path, file.buffer!, { flag: 'wx' })
+      }
       written.push(file.path)
     }
     const endpoints = mergeEndpoints(backup.endpoints as GptImageEndpoint[])
     maps.endpoint = endpoints.map
     addedEndpointIds = endpoints.addedIds
     remapRecords([tasks, items], maps)
-    if (studioEntries.length) {
+    if (studioPlans.length) {
+      const studioEntries = studioPlans.map((plan) => ({
+        item: plan.item,
+        buffer: plan.buffer,
+        sourcePath: plan.sourcePath,
+        moveSource: consumeMoveFlag(plan.assetPath, Boolean(plan.sourcePath)),
+      }))
       await studioManager.restoreBackupItems(studioEntries)
       studioWritten = true
     }
@@ -610,12 +666,17 @@ async function applyTaskBackup(
   }
 }
 
-/** Upload to a private staging file, then validate and import one asset at a time. */
+/**
+ * Upload to a private staging directory inside DATA_DIR (never OpenWrt's RAM-backed /tmp tmpfs),
+ * then validate and import one asset at a time with same-filesystem O(1) rename.
+ */
 export async function restoreTaskBackupStream(
   body: ReadableStream<Uint8Array>,
 ) {
+  const stagingParent = path.join(getDataDir(), '.tmp-restore')
+  await fs.ensureDir(stagingParent)
   const tempRoot = await fs.mkdtemp(
-    path.join(os.tmpdir(), 'openlinai-task-restore-'),
+    path.join(stagingParent, 'openlinai-task-restore-'),
   )
   try {
     const archivePath = path.join(tempRoot, 'upload.zip')
@@ -641,7 +702,7 @@ export async function restoreTaskBackupStream(
     return await exclusive(() => restoreStagedBackup(archivePath, tempRoot))
   } finally {
     if (
-      path.dirname(path.resolve(tempRoot)) !== path.resolve(os.tmpdir()) ||
+      path.dirname(path.resolve(tempRoot)) !== path.resolve(stagingParent) ||
       !path.basename(tempRoot).startsWith('openlinai-task-restore-')
     )
       throw new Error('恢复临时目录路径无效')
@@ -754,8 +815,14 @@ async function restoreStagedBackup(archivePath: string, tempRoot: string) {
       if (actual.bytes !== asset.bytes || actual.sha256 !== asset.sha256)
         throw new Error('备份图片校验失败')
     }
+    // Close the archive handle before moving staged assets on Windows.
+    zip.close()
     return await applyTaskBackup(backup, sources)
   } finally {
-    zip.close()
+    try {
+      zip.close()
+    } catch {
+      // already closed
+    }
   }
 }

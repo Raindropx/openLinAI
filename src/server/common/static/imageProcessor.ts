@@ -1,8 +1,10 @@
 import { execFile, spawn } from 'child_process'
 import { promisify } from 'util'
+import zlib from 'zlib'
 import fs from 'fs-extra'
 
 const execFileAsync = promisify(execFile)
+const deflateAsync = promisify(zlib.deflate)
 
 export const IMAGE_MAX_DIMENSION = 1600
 export const IMAGE_COMPRESS_QUALITY = 60
@@ -29,8 +31,12 @@ const FFMPEG_MAX_CONCURRENCY = Math.max(
   ),
 )
 let activeFfmpegTasks = 0
-const ffmpegHighPriorityQueue: Array<() => void> = []
-const ffmpegTaskQueue: Array<() => void> = []
+interface QueuedFfmpegWaiter {
+  run: () => void
+  cancel: () => void
+}
+const ffmpegHighPriorityQueue: QueuedFfmpegWaiter[] = []
+const ffmpegTaskQueue: QueuedFfmpegWaiter[] = []
 
 type ImageBackend = 'sharp' | 'ffmpeg'
 
@@ -52,14 +58,40 @@ function getFfmpegBin(): string {
   return process.env.FFMPEG_BIN || 'ffmpeg'
 }
 
+function makeAbortError(signal: AbortSignal): Error {
+  const reason = signal.reason
+  if (reason instanceof Error) return reason
+  const err = new Error('Image processing aborted')
+  err.name = 'AbortError'
+  return err
+}
+
 async function withFfmpegSlot<T>(
   task: () => Promise<T>,
   priority = false,
+  signal?: AbortSignal,
 ): Promise<T> {
+  if (signal?.aborted) {
+    throw makeAbortError(signal)
+  }
   if (activeFfmpegTasks >= FFMPEG_MAX_CONCURRENCY) {
-    await new Promise<void>((resolve) =>
-      (priority ? ffmpegHighPriorityQueue : ffmpegTaskQueue).push(resolve),
-    )
+    const queue = priority ? ffmpegHighPriorityQueue : ffmpegTaskQueue
+    await new Promise<void>((resolve, reject) => {
+      const waiter: QueuedFfmpegWaiter = {
+        run: () => {
+          signal?.removeEventListener('abort', waiter.cancel)
+          resolve()
+        },
+        cancel: () => {
+          const idx = queue.indexOf(waiter)
+          if (idx !== -1) queue.splice(idx, 1)
+          signal?.removeEventListener('abort', waiter.cancel)
+          reject(makeAbortError(signal!))
+        },
+      }
+      signal?.addEventListener('abort', waiter.cancel, { once: true })
+      queue.push(waiter)
+    })
   } else {
     activeFfmpegTasks += 1
   }
@@ -70,7 +102,7 @@ async function withFfmpegSlot<T>(
     const nextTask =
       ffmpegHighPriorityQueue.shift() ?? ffmpegTaskQueue.shift()
     if (nextTask) {
-      nextTask()
+      nextTask.run()
     } else {
       activeFfmpegTasks -= 1
     }
@@ -317,6 +349,85 @@ async function compressUploadWithFfmpeg(
   ])
 }
 
+let fallbackCrcTable: Uint32Array | undefined
+
+function computeCrc32(chunk: Buffer, initial?: number): number {
+  const nativeCrc32 = (
+    zlib as typeof zlib & { crc32?: (data: Buffer, value?: number) => number }
+  ).crc32
+  if (typeof nativeCrc32 === 'function') {
+    return nativeCrc32(chunk, initial) >>> 0
+  }
+  if (!fallbackCrcTable) {
+    fallbackCrcTable = new Uint32Array(256)
+    for (let n = 0; n < 256; n += 1) {
+      let c = n
+      for (let k = 0; k < 8; k += 1) {
+        c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      }
+      fallbackCrcTable[n] = c >>> 0
+    }
+  }
+  let crc = initial === undefined ? 0xffffffff : (initial ^ 0xffffffff) >>> 0
+  for (let i = 0; i < chunk.length; i += 1) {
+    crc = fallbackCrcTable[(crc ^ chunk[i]) & 0xff] ^ (crc >>> 8)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const typeBytes = Buffer.from(type, 'ascii')
+  const out = Buffer.allocUnsafe(12 + data.length)
+  out.writeUInt32BE(data.length, 0)
+  typeBytes.copy(out, 4)
+  if (data.length > 0) data.copy(out, 8)
+  const crc = computeCrc32(data, computeCrc32(typeBytes))
+  out.writeUInt32BE(crc, 8 + data.length)
+  return out
+}
+
+/**
+ * Offload RGBA -> PNG compression to libuv's native zlib worker threadpool
+ * with Sub (1) scanline filtering, avoiding pngjs's multi-buffer synchronous JS filter pass.
+ */
+export async function encodeRgbaToPng(
+  rgba: Buffer,
+  width: number,
+  height: number,
+): Promise<Buffer> {
+  if (rgba.length !== width * height * 4) {
+    throw new Error('RGBA 缓冲区长度与图片宽高不匹配')
+  }
+  const stride = width * 4
+  const rawScanlines = Buffer.allocUnsafe((stride + 1) * height)
+  for (let y = 0; y < height; y += 1) {
+    const srcRow = y * stride
+    const dstRow = y * (stride + 1)
+    rawScanlines[dstRow] = 1 // Sub filter
+    for (let i = 0; i < 4; i += 1) {
+      rawScanlines[dstRow + 1 + i] = rgba[srcRow + i]
+    }
+    for (let i = 4; i < stride; i += 1) {
+      rawScanlines[dstRow + 1 + i] = (rgba[srcRow + i] - rgba[srcRow + i - 4]) & 0xff
+    }
+  }
+  const compressed = await deflateAsync(rawScanlines, { level: 6 })
+  const ihdr = Buffer.allocUnsafe(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8 // bit depth
+  ihdr[9] = 6 // RGBA
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', compressed),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
 /**
  * 生成缩略图文件：短边缩放到 THUMB_SIZE，写入 thumbPath。
  * 无法读取尺寸或编码失败时不写入文件，由调用方按文件是否存在判断。
@@ -324,11 +435,13 @@ async function compressUploadWithFfmpeg(
 export async function generateThumbnailFile(
   sourcePath: string,
   thumbPath: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (getBackend() === 'ffmpeg') {
-    await generateThumbnailWithFfmpeg(sourcePath, thumbPath)
+    await generateThumbnailWithFfmpeg(sourcePath, thumbPath, signal)
     return
   }
+  if (signal?.aborted) throw makeAbortError(signal)
   const sharp = (await import('sharp')).default
   const thumbBuffer = await sharp(sourcePath, {
     limitInputPixels: IMAGE_MAX_INPUT_PIXELS,
@@ -342,35 +455,39 @@ export async function generateThumbnailFile(
 async function generateThumbnailWithFfmpeg(
   sourcePath: string,
   thumbPath: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   // 短边缩放到 THUMB_SIZE：横图 (iw>ih) 时 h=THUMB_SIZE、w 自适应；竖图反之。
   // 单引号保护表达式内的逗号不被当作滤镜链分隔符。
   const scaleFilter = `scale='if(gt(iw,ih),-2,${THUMB_SIZE})':'if(gt(iw,ih),${THUMB_SIZE},-2)'`
-  await withFfmpegSlot(() =>
-    execFileAsync(
-      getFfmpegBin(),
-      [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-y',
-        '-max_pixels',
-        String(IMAGE_MAX_INPUT_PIXELS),
-        '-i',
-        sourcePath,
-        '-filter_complex',
-        buildJpegFilter(scaleFilter),
-        '-map',
-        '[output]',
-        '-frames:v',
-        '1',
-        '-c:v',
-        'mjpeg',
-        '-q:v',
-        String(FFMPEG_JPEG_QUALITY_THUMB),
-        thumbPath,
-      ],
-      { timeout: 30000 },
-    ),
+  await withFfmpegSlot(
+    () =>
+      execFileAsync(
+        getFfmpegBin(),
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-y',
+          '-max_pixels',
+          String(IMAGE_MAX_INPUT_PIXELS),
+          '-i',
+          sourcePath,
+          '-filter_complex',
+          buildJpegFilter(scaleFilter),
+          '-map',
+          '[output]',
+          '-frames:v',
+          '1',
+          '-c:v',
+          'mjpeg',
+          '-q:v',
+          String(FFMPEG_JPEG_QUALITY_THUMB),
+          thumbPath,
+        ],
+        { timeout: 30000 },
+      ),
+    false,
+    signal,
   )
 }

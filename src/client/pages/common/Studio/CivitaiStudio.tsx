@@ -34,7 +34,11 @@ import {
   type CivitaiSite,
   type CivitaiStudioJob,
 } from '../../../../shared/civitai-generation'
-import { studioFileUrl, type StudioItem } from '../../../../shared/studio'
+import {
+  studioFileUrl,
+  studioThumbnailUrl,
+  type StudioItem,
+} from '../../../../shared/studio'
 import type {
   CivitaiModelSearchResult,
   StudioProviderSettings,
@@ -134,7 +138,6 @@ export function CivitaiStudio({
     { id: string; request: CivitaiGenerateRequest } | undefined
   >(undefined)
   const busyRef = useRef(false)
-  const watched = Form.useWatch([], generationForm)
   const [referenceItemId, setReferenceItemId] = useState<string>()
   const [viewSource, setViewSource] = useState(false)
   const [result, setResult] = useState<CivitaiModelSearchResult>({ items: [] })
@@ -147,13 +150,24 @@ export function CivitaiStudio({
     (item) => item.id === selectedItemId && item.format !== 'psd',
   )
   const activeJob = jobs.find((job) => !job.settled)
-  const estimateKey = JSON.stringify({
-    watched,
+  const resourceEstimateKey = JSON.stringify({
     site,
     model,
     loras,
     referenceItemId,
   })
+  const buildEstimateKey = () =>
+    JSON.stringify({
+      watched: generationForm.getFieldsValue(true),
+      site,
+      model,
+      loras,
+      referenceItemId,
+    })
+
+  useEffect(() => {
+    setEstimate(undefined)
+  }, [resourceEstimateKey])
 
   const receiveJob = (job: CivitaiStudioJob) => {
     if (submission.current?.id === job.id) submission.current = undefined
@@ -410,7 +424,7 @@ export function CivitaiStudio({
       }
       if (estimateOnly) {
         const result = await estimateCivitaiGeneration(request)
-        setEstimate({ ...result, key: estimateKey })
+        setEstimate({ ...result, key: buildEstimateKey() })
       } else {
         submission.current = { id: submission.current?.id || uuidv4(), request }
         const job = await submitCivitaiGeneration(
@@ -650,6 +664,7 @@ export function CivitaiStudio({
             initialValues={INITIAL_GENERATION}
             className="studio-generation-form"
             onValuesChange={(changed: Partial<CivitaiGenerateRequest>) => {
+              if (estimate) setEstimate(undefined)
               for (const field of PRESET_FIELDS)
                 if (
                   field.keys.some(
@@ -803,8 +818,13 @@ export function CivitaiStudio({
             {referenceItem ? (
               <div className="studio-reference-preview">
                 <img
-                  src={studioFileUrl(referenceItem.id)}
+                  src={studioThumbnailUrl(
+                    referenceItem.id,
+                    referenceItem.format,
+                  )}
                   alt={referenceItem.name}
+                  loading="lazy"
+                  decoding="async"
                 />
                 <div>
                   <strong>{referenceItem.name}</strong>
@@ -832,7 +852,7 @@ export function CivitaiStudio({
             >
               {t('预估 Buzz')}
             </Button>
-            {estimate?.key === estimateKey && (
+            {estimate && estimate.key === buildEstimateKey() && (
               <span>
                 {t('预估')} {estimate.cost} {t('Buzz · 以实际扣费为准')}
               </span>

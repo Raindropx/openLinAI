@@ -1,14 +1,21 @@
 import { z } from 'zod'
-import { normalizeLaoZhangModel, usesLaoZhangImages } from './laozhang'
+import {
+  LAOZHANG_NANO_BANANA_3,
+  normalizeLaoZhangModel,
+  usesLaoZhangImages,
+} from './laozhang'
 
 // Both the guide and API reference specify 2–16 frames (checked 2026-11-07).
 export const GPT_IMAGE_GIF_MAX_FRAMES = 16
+export const GPT_IMAGE_GIF_DEFAULT_FRAMES = 9
+export const GPT_IMAGE_GIF_DEFAULT_FRAME_MS = 200
 export const gptImageOptionsSchema = z.object({
   outputFormat: z.enum(['png', 'jpeg', 'webp', 'gif', 'svg']).optional(),
   complexity: z.enum(['low', 'medium', 'high']).optional(),
   svgModel: z.string().trim().max(200).optional(),
   frameCount: z.number().int().min(2).max(GPT_IMAGE_GIF_MAX_FRAMES).optional(),
   frameDurationMs: z.number().int().min(20).max(2000).multipleOf(10).optional(),
+  transparentBackground: z.boolean().optional(),
 })
 export type GptImageOptions = z.infer<typeof gptImageOptionsSchema>
 
@@ -37,7 +44,18 @@ function compatibleModelProvider(baseURL: string, model: string) {
   }
 }
 
-/** The OpenAI and LaoZhang Images adapters forward these options. */
+export function usesLaoZhangNanoBanana3(
+  endpoint: GptImageOptionsEndpoint,
+  editing = false,
+) {
+  const model = editing ? endpoint.editModel || endpoint.model : endpoint.model
+  return (
+    usesLaoZhangImages(endpoint) &&
+    normalizeLaoZhangModel(model) === LAOZHANG_NANO_BANANA_3
+  )
+}
+
+/** Output controls available for the active generation or edit model. */
 export function supportsGptImageOptions(
   endpoint: GptImageOptionsEndpoint,
   editing = false,
@@ -45,11 +63,15 @@ export function supportsGptImageOptions(
   const model = editing ? endpoint.editModel || endpoint.model : endpoint.model
   if (usesLaoZhangImages(endpoint)) {
     const normalized = normalizeLaoZhangModel(model)
-    return normalized.startsWith('gpt-image-') && isGptImage26(normalized)
+    return (
+      normalized === LAOZHANG_NANO_BANANA_3 ||
+      (normalized.startsWith('gpt-image-') && isGptImage26(normalized))
+    )
   }
   if (endpoint.engine && endpoint.engine !== 'openai-images') return false
   return (
-    isGptImage26(model) || Boolean(compatibleModelProvider(endpoint.baseURL, model))
+    isGptImage26(model) ||
+    Boolean(compatibleModelProvider(endpoint.baseURL, model))
   )
 }
 
@@ -76,7 +98,19 @@ export function validateGptImageOptions(
     return 'GPT Image 输出参数无效'
   if (!supportsGptImageOptions(endpoint, imageCount > 0))
     return '当前端点或模型不支持 GPT Image 2.6 输出参数'
-  if (imageCount > 16) return 'GPT Image 最多支持 16 张参考图'
+  if (usesLaoZhangNanoBanana3(endpoint, imageCount > 0)) {
+    if (imageCount > 14) return '该 Nano Banana 模型最多使用 14 张参考图'
+    if (
+      (options.outputFormat && options.outputFormat !== 'gif') ||
+      options.complexity ||
+      options.svgModel
+    )
+      return 'Nano Banana 3 支持默认图片格式、透明背景和 GIF 动图'
+  } else {
+    if (imageCount > 16) return 'GPT Image 最多支持 16 张参考图'
+    if (options.transparentBackground !== undefined)
+      return '仅老张 Nano Banana 3 支持按任务设置透明背景'
+  }
   if (options.outputFormat === 'svg') {
     const restriction = gptImageSvgRestriction(endpoint, imageCount > 0)
     if (restriction) return restriction
@@ -100,8 +134,9 @@ export function gptImageRequestParams(options?: GptImageOptions) {
       : {}),
     ...(options?.outputFormat === 'gif'
       ? {
-          frame_count: options.frameCount ?? 9,
-          frame_duration_ms: options.frameDurationMs ?? 200,
+          frame_count: options.frameCount ?? GPT_IMAGE_GIF_DEFAULT_FRAMES,
+          frame_duration_ms:
+            options.frameDurationMs ?? GPT_IMAGE_GIF_DEFAULT_FRAME_MS,
           // The API chooses a valid per-frame size within its total pixel budget.
           size: 'auto' as const,
         }
