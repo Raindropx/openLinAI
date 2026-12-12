@@ -1,3 +1,4 @@
+import type { TaskCatalogDelta } from '../../shared/task-catalog'
 import { randomUUID } from 'crypto'
 import fs from 'fs-extra'
 import path from 'path'
@@ -16,7 +17,12 @@ const titleCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'f
         a.localeCompare(b, 'zh-CN', { numeric: true, sensitivity: 'base' }),
     }
 const summaryCache = new WeakMap<Task, Task>()
-let cached: {
+// Only retain changed IDs, never prior snapshots or their image payloads.
+const changes = new Map<string, string[]>()
+const MAX_REVISIONS = 32
+const MAX_CHANGED_IDS = 256
+
+interface TaskSnapshot {
   revision: string
   etag: string
   catalogJson: string
@@ -26,9 +32,60 @@ let cached: {
   folders: Awaited<ReturnType<typeof taskManager.getFolders>>
   folderIdSet: Set<string>
   folderNameById: Map<string, string>
-} | undefined
-let reading: Promise<NonNullable<typeof cached>> | undefined
-export async function taskSnapshot(): Promise<NonNullable<typeof cached>> {
+}
+
+let cached: TaskSnapshot | undefined
+let reading: Promise<TaskSnapshot> | undefined
+
+function recordChanges(previous: TaskSnapshot, next: TaskSnapshot) {
+  const ids: string[] = []
+  if (previous.byId.size !== previous.tasks.length || next.byId.size !== next.tasks.length) {
+    changes.clear()
+    return
+  }
+  // Copy-on-write preserves identity for all unchanged tasks.
+  for (const task of next.tasks) {
+    if (previous.byId.get(task.id) !== task) ids.push(task.id)
+    if (ids.length > MAX_CHANGED_IDS) break
+  }
+  for (const id of previous.byId.keys()) {
+    if (ids.length > MAX_CHANGED_IDS) break
+    if (!next.byId.has(id)) ids.push(id)
+  }
+  if (ids.length > MAX_CHANGED_IDS) {
+    changes.clear()
+    return
+  }
+  changes.set(previous.revision, ids)
+  if (changes.size > MAX_REVISIONS) changes.delete(changes.keys().next().value!)
+}
+
+/** Use final server positions so browser locale differences cannot reorder ties. */
+export function catalogDelta(snapshot: TaskSnapshot, since: string): TaskCatalogDelta | undefined {
+  if (snapshot !== cached) return
+  const changed = new Set<string>()
+  if (since !== snapshot.revision) {
+    if (!changes.has(since)) return
+    let include = false
+    for (const [revision, ids] of changes) {
+      if (revision === since) include = true
+      if (include) for (const id of ids) changed.add(id)
+      if (changed.size > MAX_CHANGED_IDS) return
+    }
+  }
+  const upserts: [number, Task][] = []
+  if (changed.size) {
+    snapshot.summaries.forEach((task, index) => {
+      if (changed.delete(task.id)) upserts.push([index, task])
+    })
+  }
+  return {
+    since, revision: snapshot.revision, folders: snapshot.folders,
+    upserts, removed: [...changed], total: snapshot.tasks.length,
+  }
+}
+
+export async function taskSnapshot(): Promise<TaskSnapshot> {
   const stamps = await Promise.all(['tasks.json', 'task-folders.json'].map(async (name) => {
     try { const stat = await fs.stat(path.join(getDataDir(), name)); return `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'; throw error }
@@ -44,14 +101,15 @@ export async function taskSnapshot(): Promise<NonNullable<typeof cached>> {
     const folderIdSet = new Set(folders.map((folder) => folder.id))
     const folderNameById = new Map(folders.map((folder) => [folder.id, folder.name]))
     const etag = `W/"${revision}"`
-    const catalogJson = JSON.stringify({
-      success: true,
-      data: { tasks: summaries, folders, revision },
-    })
+    let catalogJson: string | undefined
     const snapshot = {
       revision,
       etag,
-      catalogJson,
+      get catalogJson() {
+        return catalogJson ??= JSON.stringify({
+          success: true, data: { tasks: summaries, folders, revision },
+        })
+      },
       tasks,
       summaries,
       folders,
@@ -59,7 +117,10 @@ export async function taskSnapshot(): Promise<NonNullable<typeof cached>> {
       folderNameById,
       byId: new Map(tasks.map((task) => [task.id, task])),
     }
-    if (resourceRevision('tasks') === eventRevision) cached = snapshot
+    if (resourceRevision('tasks') === eventRevision) {
+      if (cached) recordChanges(cached, snapshot)
+      cached = snapshot
+    }
     return snapshot
   })()
   reading = promise

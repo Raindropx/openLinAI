@@ -17,11 +17,21 @@ import {
   streamTaskDownload,
 } from '../../common/task-download'
 import { taskManager } from '../../common/task-manager'
-import { getTaskPage, taskSnapshot } from '../../common/task-pages'
+import { catalogDelta, getTaskPage, taskSnapshot } from '../../common/task-pages'
 
 const taskApi = new Hono()
   .get('/catalog', async (c) => {
     const snapshot = await taskSnapshot()
+    const since = c.req.query('since')
+    if (since) {
+      c.header('Cache-Control', 'no-store')
+      const delta = catalogDelta(snapshot, since)
+      if (delta) return c.json({ success: true as const, data: delta })
+      // Unknown revisions (including a server restart) recover in one round trip.
+      return c.body(snapshot.catalogJson, 200, {
+        'Content-Type': 'application/json; charset=UTF-8',
+      }) as never
+    }
     const ifNoneMatch = c.req.header('if-none-match')
     if (
       ifNoneMatch &&

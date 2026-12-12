@@ -9,6 +9,7 @@ const deflateAsync = promisify(zlib.deflate)
 export const IMAGE_MAX_DIMENSION = 1600
 export const IMAGE_COMPRESS_QUALITY = 60
 export const THUMB_SIZE = 200
+export const PREVIEW_MAX_DIMENSION = 960
 const THUMB_COMPRESS_QUALITY = 40
 const IMAGE_MAX_INPUT_PIXELS = 40_000_000
 
@@ -426,6 +427,36 @@ export async function encodeRgbaToPng(
     makePngChunk('IDAT', compressed),
     makePngChunk('IEND', Buffer.alloc(0)),
   ])
+}
+
+/** The router's MJPEG thumbnails flatten transparency. Encode scaled RGBA
+ * with zlib instead, so the FFmpeg build needs neither WebP nor PNG encoding. */
+export async function generatePreviewFile(
+  sourcePath: string,
+  destination: string,
+  dimensions: { width: number; height: number },
+  signal?: AbortSignal,
+) {
+  const limit = PREVIEW_MAX_DIMENSION
+  if (getBackend() === 'ffmpeg') {
+    const scale = Math.min(1, limit / Math.max(dimensions.width, dimensions.height))
+    const width = Math.max(1, Math.round(dimensions.width * scale))
+    const height = Math.max(1, Math.round(dimensions.height * scale))
+    return withFfmpegSlot(async () => {
+      const { stdout } = await execFileAsync(getFfmpegBin(), [
+        '-hide_banner', '-loglevel', 'error', '-max_pixels', String(IMAGE_MAX_INPUT_PIXELS),
+        '-i', sourcePath, '-vf', `scale=${width}:${height},format=rgba`,
+        '-frames:v', '1', '-f', 'rawvideo', 'pipe:1',
+      ], { encoding: 'buffer', maxBuffer: limit * limit * 4, timeout: 30000, signal })
+      await fs.writeFile(destination, await encodeRgbaToPng(stdout, width, height))
+    }, false, signal)
+  }
+  const sharp = (await import('sharp')).default
+  await sharp(sourcePath, { limitInputPixels: IMAGE_MAX_INPUT_PIXELS })
+    .rotate()
+    .resize(limit, limit, { fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: 82 })
+    .toFile(destination)
 }
 
 /**

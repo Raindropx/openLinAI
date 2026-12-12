@@ -15,7 +15,7 @@ import { useRecentImages } from '../../../hooks/useRecentImages'
 import { useThumbnailCacheVersion } from '../../../hooks/useThumbnailCacheVersion'
 import { t, useAppLanguage } from '../../../i18n'
 import { useGlobalStore } from '../../../store/global'
-import { imageThumbnailUrl } from '../../../utils/imageUrls'
+import { imageThumbnailUrl, workspacePreviewUrl } from '../../../utils/imageUrls'
 import { uploadInputImageFromUrl } from '../../../utils/uploadInputImage'
 import { CopyToStudioButton } from '../Studio/CopyToStudioButton'
 
@@ -32,6 +32,7 @@ function getOutputUrls(task: Task) {
 }
 
 function WorkspaceImageGrid({ urls }: { urls: string[] }) {
+  const thumbnailVersion = useThumbnailCacheVersion()
   const gridRef = useRef<HTMLDivElement>(null)
   const { width = 0, height = 0 } = useSize(gridRef) ?? {}
   const gap = Math.min(12, Math.min(width, height) / urls.length / 2)
@@ -63,7 +64,8 @@ function WorkspaceImageGrid({ urls }: { urls: string[] }) {
         {urls.map((url, index) => (
           <Image
             key={`${url}-${index}`}
-            src={url}
+            src={urls.length > 1 ? workspacePreviewUrl(url, thumbnailVersion) : url}
+            preview={{ src: url }}
             alt={t('生成结果 {0}', [index + 1])}
             classNames={{
               root: 'min-h-0 min-w-0 overflow-hidden rounded-lg border border-[#343a44] bg-black/35 shadow-2xl',
@@ -92,9 +94,11 @@ export function WorkspaceCanvas({
   const selectedTask =
     imageTasks.find((task) => task.id === selectedTaskId) ?? imageTasks[0]
   const selectedUrls = selectedTask ? getOutputUrls(selectedTask) : []
-  const recentTasks = imageTasks
-    .filter((task) => getOutputUrls(task).length > 0)
-    .slice(0, 12)
+  const recentTasks: Task[] = []
+  for (const task of imageTasks) {
+    if (getOutputUrls(task).length) recentTasks.push(task)
+    if (recentTasks.length === 12) break
+  }
 
   useEffect(() => {
     if (selectedTask && selectedTask.id !== selectedTaskId) {

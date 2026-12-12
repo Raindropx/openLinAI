@@ -1,4 +1,5 @@
 import { assertInputImagesExist, generationSignal, cancelGenerationTask, registerGenerationTask, withImageLifecycle, checkGenerationCancelled, isGenerationTaskActive, withImageGeneration } from '../image-lifecycle'
+import { isDeepStrictEqual } from 'node:util'
 import { EventEmitter } from 'events'
 import fs from 'fs-extra'
 import path from 'path'
@@ -70,7 +71,6 @@ function cleanClone<T>(value: T): T {
 
 export class TaskManager extends EventEmitter {
   private dataDir: string
-  private tasksDbPath: string
   private logger: Logger
   private store: SafeJsonStore<Task[]>
   private folderStore: SafeJsonStore<TaskFolder[]>
@@ -79,28 +79,12 @@ export class TaskManager extends EventEmitter {
   constructor() {
     super()
     this.dataDir = getDataDir()
-    this.tasksDbPath = path.join(this.dataDir, 'tasks.json')
     this.logger = new Logger('task-manager')
-    this.store = new SafeJsonStore<Task[]>(this.tasksDbPath)
+    this.store = new SafeJsonStore<Task[]>(path.join(this.dataDir, 'tasks.json'))
     this.folderStore = new SafeJsonStore<TaskFolder[]>(
       path.join(this.dataDir, 'task-folders.json'),
     )
-    this.init()
-  }
-
-  private init() {
-    if (!fs.existsSync(this.dataDir)) {
-      fs.mkdirSync(this.dataDir, { recursive: true })
-    }
-    if (!fs.existsSync(this.tasksDbPath)) {
-      fs.writeFileSync(this.tasksDbPath, JSON.stringify([]), 'utf-8')
-      this.store.seedCacheSync([])
-      return
-    }
-
-    try {
-      const data = fs.readFileSync(this.tasksDbPath, 'utf-8')
-      const tasks: Task[] = JSON.parse(data)
+    this.store.initializeRecordsSync(() => [], (tasks) => {
       let changed = false
       for (const task of tasks) {
         if (task.imageBilling?.status === 'pending') {
@@ -113,19 +97,8 @@ export class TaskManager extends EventEmitter {
           changed = true
         }
       }
-      if (changed) {
-        const tmp = `${this.tasksDbPath}.init.tmp`
-        fs.writeFileSync(tmp, JSON.stringify(tasks), 'utf-8')
-        fs.renameSync(tmp, this.tasksDbPath)
-      }
-      this.store.seedCacheSync(tasks)
-    } catch (error) {
-      // tasks.json 损坏：备份后重建空文件，避免服务卡死
-      this.logger.error('tasks.json 解析失败，正在备份并重建:', error)
-      this.store.backupCorruptFileSync()
-      fs.writeFileSync(this.tasksDbPath, JSON.stringify([]), 'utf-8')
-      this.store.seedCacheSync([])
-    }
+      return changed
+    })
   }
 
   private async notifyTasksUpdate(tasks?: Task[]) {
@@ -158,6 +131,7 @@ export class TaskManager extends EventEmitter {
     return this.withFolders(async () => {
       const normalizedName = taskFolderNameSchema.parse(name)
       let folder!: TaskFolder
+      let changed = true
       await this.folderStore.mutate(
         (list) => {
           if (
@@ -173,6 +147,11 @@ export class TaskManager extends EventEmitter {
           if (id) {
             const index = list.findIndex((item) => item.id === id)
             if (index < 0) throw new Error('文件夹不存在')
+            if (list[index].name === normalizedName) {
+              folder = { ...list[index] }
+              changed = false
+              return list
+            }
             folder = { id, name: normalizedName }
             const next = [...list]
             next[index] = folder
@@ -183,7 +162,7 @@ export class TaskManager extends EventEmitter {
         },
         { copyOnWrite: true },
       )
-      await this.notifyTasksUpdate()
+      if (changed) await this.notifyTasksUpdate()
       return folder
     })
   }
@@ -193,7 +172,7 @@ export class TaskManager extends EventEmitter {
       if (!(await this.getFolders(true)).some((folder) => folder.id === id))
         throw new Error('文件夹不存在')
       // Preserve tasks and images; if catalog writing fails, an empty folder remains.
-      await this.store.mutate(
+      await this.mutateTasks(
         (list) => {
           if (!list.some((task) => task.folderId === id)) return list
           return list.map((task) => {
@@ -220,32 +199,37 @@ export class TaskManager extends EventEmitter {
       )
         throw new Error('文件夹不存在')
       const selected = new Set(ids)
-      let count = 0
-      const tasks = await this.store.mutate(
+      let changed = false
+      const tasks = await this.mutateTasks(
         (list) => {
           // Validate the entire batch before writing so a stale selection cannot partially move.
-          const existing = new Set(list.map((task) => task.id))
-          if ([...selected].some((id) => !existing.has(id)))
-            throw new Error('任务不存在')
-          return list.map((task) => {
-            if (!selected.has(task.id)) return task
-            count++
-            if (folderId) return { ...task, folderId }
-            const { folderId: _removed, ...rest } = task
-            return rest
-          })
+          let found = 0
+          let next = list
+          for (let i = 0; i < list.length; i++) {
+            const task = list[i]
+            if (!selected.has(task.id)) continue
+            found++
+            if ((task.folderId ?? '') === (folderId ?? '')) continue
+            if (next === list) next = [...list]
+            next[i] = { ...task }
+            if (folderId) next[i].folderId = folderId
+            else delete next[i].folderId
+          }
+          if (found !== selected.size) throw new Error('任务不存在')
+          changed = next !== list
+          return next
         },
         { copyOnWrite: true },
       )
-      await this.notifyTasksUpdate(tasks)
-      return count
+      if (changed) await this.notifyTasksUpdate(tasks)
+      return selected.size
     })
   }
 
   public async addCompletedTask(task: Task): Promise<void> {
     if (task.status !== 'completed') throw new Error('只能归档已完成的作品')
     const tasks = await withImageLifecycle(() =>
-      this.store.mutate((list) => [...list, cleanClone(task)], {
+      this.mutateTasks((list) => [...list, cleanClone(task)], {
         copyOnWrite: true,
       }),
     )
@@ -280,7 +264,7 @@ export class TaskManager extends EventEmitter {
         const webp = header.length >= 12 && header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP'
         if (!png && !jpeg && !webp) throw new Error('视频参考图必须是 PNG、JPEG 或 WebP')
       }
-      const tasks = await this.store.mutate(
+      const tasks = await this.mutateTasks(
         (list) => {
           if (list.some((item) => item.id === task.id)) throw new Error('任务编号已存在')
           return [...list, cleanClone(task)]
@@ -293,7 +277,8 @@ export class TaskManager extends EventEmitter {
 
   /** Atomic video updates prevent retrieval progress from overwriting generation state. */
   public async mutateVideoTask(id: string, mutate: (video: VideoTask) => void): Promise<void> {
-    const tasks = await this.store.mutate(
+    let changed = false
+    const tasks = await this.mutateTasks(
       (list) => {
         const index = list.findIndex((task) => task.id === id && task.video)
         if (index === -1) return list
@@ -315,11 +300,13 @@ export class TaskManager extends EventEmitter {
                   : ('running' as const),
           error: video.error,
         })
+        if (isDeepStrictEqual(task, next[index])) return list
+        changed = true
         return next
       },
       { copyOnWrite: true },
     )
-    await this.notifyTasksUpdate(tasks)
+    if (changed) await this.notifyTasksUpdate(tasks)
   }
 
   /** Append a validated backup without replacing existing tasks or folders. */
@@ -356,7 +343,7 @@ export class TaskManager extends EventEmitter {
         { copyOnWrite: true },
       )
       try {
-        const restored = await this.store.mutate(
+        const restored = await this.mutateTasks(
           (list) => {
             const ids = new Set(list.map((task) => task.id))
             if (tasks.some((task) => ids.has(task.id)))
@@ -423,7 +410,7 @@ export class TaskManager extends EventEmitter {
         createdAt: Date.now(),
       })
 
-      const tasks = await this.store.mutate(
+      const tasks = await this.mutateTasks(
         (list) => [...list, newTask],
         { copyOnWrite: true },
       )
@@ -455,7 +442,7 @@ export class TaskManager extends EventEmitter {
           gptTokenUsage: undefined,
           usage: undefined,
         })
-        const tasks = await this.store.mutate(
+        const tasks = await this.mutateTasks(
           (list) => list.map((item) => item.id === id ? next : item),
           { copyOnWrite: true },
         )
@@ -505,7 +492,7 @@ export class TaskManager extends EventEmitter {
         // A retry can claim a task between the cancellation check and acquiring the lock.
         if (ids.some(isGenerationTaskActive)) return undefined
         let removed: Task[] = []
-        const tasks = await this.store.mutate(
+        const tasks = await this.mutateTasks(
           (list) => {
             // A concurrent delete may already have removed a validated task.
             removed = list.filter((task) => selected.has(task.id))
@@ -533,7 +520,7 @@ export class TaskManager extends EventEmitter {
     try {
       let outputUrl: string | undefined
       let error: string | undefined
-      const tasks = await this.store.mutate(
+      const tasks = await this.mutateTasks(
         (list) => {
           const taskIndex = list.findIndex((item) => item.id === id)
           if (taskIndex === -1) {
@@ -611,23 +598,39 @@ export class TaskManager extends EventEmitter {
     return withImageLifecycle(async () => {
       if (updates.outputUrls || updates.status === 'completed') checkGenerationCancelled()
       let found = false
-      const tasks = await this.store.mutate(
+      let changed = false
+      const tasks = await this.mutateTasks(
         (list) => {
           const index = list.findIndex((t) => t.id === id)
           if (index === -1) return list
           found = true
+          const updated = cleanClone({ ...list[index], ...updates })
+          if (isDeepStrictEqual(list[index], updated)) return list
+          changed = true
           const next = [...list]
-          next[index] = cleanClone({ ...list[index], ...updates })
+          next[index] = updated
           return next
         },
         { copyOnWrite: true },
       )
 
-      if (found) {
+      if (changed) {
         this.notifyTasksUpdate(tasks)
       }
       return found
     })
+  }
+
+  // Other mutations are ordering barriers. A status batch closes as soon as
+  // the store has read its snapshot, and every caller awaits the same commit.
+  private statusBatch?: {
+    updates: Map<string, Pick<Task, 'status' | 'error'>>
+    committed: Promise<Set<string>>
+  }
+
+  private mutateTasks(...args: Parameters<SafeJsonStore<Task[]>['mutate']>) {
+    this.statusBatch = undefined
+    return this.store.mutate(...args)
   }
 
   public async updateTaskStatus(
@@ -635,27 +638,44 @@ export class TaskManager extends EventEmitter {
     status: Task['status'],
     error?: string,
   ): Promise<boolean> {
-    let found = false
-    const tasks = await this.store.mutate(
-      (list) => {
-        const index = list.findIndex((t) => t.id === id)
-        if (index === -1) return list
-        found = true
-        const next = [...list]
-        next[index] = {
-          ...list[index],
-          status,
-          ...(error ? { error } : {}),
+    if (!this.statusBatch) {
+      const updates = new Map<string, Pick<Task, 'status' | 'error'>>()
+      const committed = this.commitStatuses(updates)
+      this.statusBatch = { updates, committed }
+    }
+    const { updates, committed } = this.statusBatch
+    updates.set(id, { ...updates.get(id), status, ...(error ? { error } : {}) })
+    return (await committed).has(id)
+  }
+
+  private async commitStatuses(updates: Map<string, Pick<Task, 'status' | 'error'>>) {
+    const close = () => {
+      if (this.statusBatch?.updates === updates) this.statusBatch = undefined
+    }
+    const found = new Set<string>()
+    let changed = false
+    try {
+      const tasks = await this.store.mutate((list) => {
+        close()
+        let next = list
+        for (let i = 0; i < list.length; i++) {
+          const task = list[i]
+          const update = updates.get(task.id)
+          if (!update) continue
+          found.add(task.id)
+          if (task.status === update.status &&
+              (update.error === undefined || task.error === update.error)) continue
+          if (next === list) next = [...list]
+          next[i] = { ...task, ...update }
+          changed = true
         }
         return next
-      },
-      { copyOnWrite: true },
-    )
-
-    if (found) {
-      this.notifyTasksUpdate(tasks)
+      }, { copyOnWrite: true })
+      if (changed) this.notifyTasksUpdate(tasks)
+      return found
+    } finally {
+      close()
     }
-    return found
   }
 }
 

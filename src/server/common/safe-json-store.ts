@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'fs-extra'
 import path from 'path'
 import { publishResource, type ResourceName } from './resource-events'
@@ -194,22 +195,54 @@ export class SafeJsonStore<T> {
     return result!
   }
 
-  /**
-   * 同步备份损坏文件（供同步初始化逻辑使用）。
-   */
-  backupCorruptFileSync(): void {
+  /** Startup only. Never turn failed reads, repairs or backups into empty databases. */
+  initializeRecordsSync(initial: () => T, repair?: (records: T) => boolean): void {
+    fs.ensureDirSync(path.dirname(this.filePath))
+    let text: string
     try {
-      if (!fs.existsSync(this.filePath)) return
-      fs.ensureDirSync(this.corruptBackupDir)
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
-      const backupName = `${path.basename(this.filePath)}.${timestamp}.corrupt`
-      fs.copyFileSync(
-        this.filePath,
-        path.join(this.corruptBackupDir, backupName),
-      )
-    } catch {
-      // 备份失败不影响主流程
+      text = fs.readFileSync(this.filePath, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      const records = initial()
+      fs.writeFileSync(this.filePath, JSON.stringify(records), { flag: 'wx' })
+      this.seedCacheSync(records)
+      return
     }
+
+    let records: T
+    try {
+      records = JSON.parse(text)
+      if (!Array.isArray(records) || records.some((item) =>
+        !item || typeof item !== 'object' || Array.isArray(item)))
+        throw new SyntaxError('预期为记录数组')
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      // A service supervisor may restart repeatedly against the same bad file.
+      const digest = createHash('sha256').update(text).digest('hex')
+      const backup = path.join(
+        this.corruptBackupDir,
+        `${path.basename(this.filePath)}.${digest}.corrupt`,
+      )
+      fs.ensureDirSync(this.corruptBackupDir)
+      try {
+        fs.copyFileSync(this.filePath, backup, fs.constants.COPYFILE_EXCL)
+      } catch (copyError) {
+        if ((copyError as NodeJS.ErrnoException).code !== 'EEXIST') throw copyError
+        if (fs.readFileSync(backup, 'utf8') !== text) throw copyError
+      }
+      throw new Error(`${this.filePath} 格式错误，已停止启动并保留原件。备份位于 ${backup}`)
+    }
+
+    if (repair?.(records)) {
+      const tmp = `${this.filePath}.${randomUUID()}.init.tmp`
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(records), { flag: 'wx' })
+        fs.renameSync(tmp, this.filePath)
+      } finally {
+        fs.rmSync(tmp, { force: true })
+      }
+    }
+    this.seedCacheSync(records)
   }
 
   private async backupCorruptFile(): Promise<void> {

@@ -1,12 +1,27 @@
 import { useEffect, useMemo, useState } from 'react'
 import { create } from 'zustand'
 import type { Task } from '../../server/common/task-manager'
-import type { TaskFolder } from '../../shared/task-folders'
+import { mergeTaskCatalog, type TaskCatalog, type TaskCatalogDelta } from '../../shared/task-catalog'
 import { createResourceCache, resourceData } from '../service/resources'
 import { useGlobalStore } from '../store/global'
 
-type Catalog = { tasks: Task[]; folders: TaskFolder[]; revision: string }
-const catalog = createResourceCache('tasks', { tasks: [], folders: [], revision: '' } as Catalog, () => resourceData<Catalog>('/api/task/catalog'))
+async function loadCatalog(previous: TaskCatalog): Promise<TaskCatalog> {
+  const url = '/api/task/catalog'
+  if (previous.revision) {
+    const response = await resourceData<TaskCatalog | TaskCatalogDelta>(
+      `${url}?since=${encodeURIComponent(previous.revision)}`, undefined, false,
+    )
+    if ('tasks' in response) return response
+    const merged = mergeTaskCatalog(previous, response)
+    if (merged) return merged
+  }
+  return resourceData<TaskCatalog>(url, undefined, false)
+}
+
+const catalog = createResourceCache<TaskCatalog>(
+  'tasks', { tasks: [], folders: [], revision: '' }, loadCatalog, 60,
+)
+
 export function useTasks(enabled = true) {
   const state = catalog.useCache(enabled)
   const { tasks, folders, revision } = state.data
@@ -19,6 +34,9 @@ export function useTasks(enabled = true) {
   return { ...state, data: tasks, folders, revision }
 }
 
+// A delta retains object identity only for unchanged tasks, including hidden
+// detail fields. Full reloads invalidate the old detail cache automatically.
+let nextStamp = 0
 const summaryStampCache = new WeakMap<Task, string>()
 let cachedSummaryRevision = ''
 let cachedSummaryById = new Map<string, Task>()
@@ -36,17 +54,7 @@ function getTaskStamp(summary: Task | undefined, fallbackRevision: string): stri
   if (!summary) return fallbackRevision
   const cached = summaryStampCache.get(summary)
   if (cached !== undefined) return cached
-  const stamp = JSON.stringify([
-    summary.status,
-    summary.folderId ?? '',
-    summary.error ?? '',
-    summary.duration ?? 0,
-    summary.outputUrl ?? '',
-    summary.outputUrls ?? null,
-    summary.imageBilling ?? null,
-    summary.video ?? null,
-    summary.listActions ?? null,
-  ])
+  const stamp = String(++nextStamp)
   summaryStampCache.set(summary, stamp)
   return stamp
 }
@@ -67,12 +75,17 @@ async function ensureDetails(ids: string[], revision: string) {
     const batch = missing.slice(offset, offset + 100)
     const request = resourceData<{ items: Task[]; revision: string }>('/api/task/page', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: batch, page: 0, pageSize: 100 }) })
       .then((result) => {
-        if (catalog.getState().data.revision !== revision || result.revision !== revision) { catalog.refresh(); return [] }
+        if (result.revision !== revision && result.revision !== catalog.getState().data.revision) {
+          catalog.refresh()
+          return []
+        }
         const latestSummaryById = getSummaryById()
         useDetails.setState((state) => {
           const next = new Map(state.entries)
           for (const task of result.items) {
-            const stamp = getTaskStamp(latestSummaryById.get(task.id) ?? task, revision)
+            const summary = latestSummaryById.get(task.id)
+            if (!summary || summary !== summaryById.get(task.id)) continue
+            const stamp = getTaskStamp(summary, revision)
             next.delete(task.id)
             next.set(task.id, { task: { ...task, outputUrls: task.outputUrls ?? (task.outputUrl ? [task.outputUrl] : []) }, stamp })
           }
@@ -103,10 +116,11 @@ export function useTaskDetails(ids: string[], revision: string) {
     const map = new Map<string, Task & { outputUrls: string[] }>()
     for (const id of uniqueIds) {
       const entry = entries.get(id)
-      if (entry) map.set(id, entry.task)
+      if (entry && entry.stamp === getTaskStamp(getSummaryById().get(id), revision))
+        map.set(id, entry.task)
     }
     return map
-  }, [entries, uniqueIds])
+  }, [entries, uniqueIds, revision])
   return { data, error, retry: () => setAttempt((value) => value + 1) }
 }
 export async function loadTask(id: string): Promise<Task> {

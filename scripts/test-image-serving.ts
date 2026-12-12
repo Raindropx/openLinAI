@@ -3,6 +3,7 @@ import childProcess from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { Readable } from 'node:stream'
 import sharp from 'sharp'
 
@@ -13,10 +14,19 @@ async function main() {
   process.env.IMAGE_BACKEND = ffmpeg ? 'ffmpeg' : 'sharp'
   const originalExec = childProcess.execFile
   let encodes = 0
-  childProcess.execFile = ((...args: any[]) => {
+  // Preserve execFile's custom promisify implementation (stdout and stderr).
+  const countedExec = (...args: any[]) => {
     encodes++
     return (originalExec as any)(...args)
-  }) as typeof originalExec
+  }
+  const execAsync = promisify(originalExec)
+  Object.defineProperty(countedExec, promisify.custom, {
+    value: (...args: any[]) => {
+      encodes++
+      return (execAsync as any)(...args)
+    },
+  })
+  childProcess.execFile = countedExec as typeof originalExec
   const originalToWeb = Readable.toWeb
   const streams: Readable[] = []
   Readable.toWeb = ((stream: Readable, options: any) => {
@@ -25,8 +35,8 @@ async function main() {
   }) as typeof originalToWeb
   try {
     const { default: api } = await import('../src/server/api/common/static')
-    const { serveImage } = await import('../src/server/common/static')
-    const { imageThumbnailUrl, localImageVariant } =
+    const { serveImage, cleanupThumbnailCache, deleteImageFile } = await import('../src/server/common/static')
+    const { imageThumbnailUrl, localImageVariant, workspacePreviewUrl } =
       await import('../src/client/utils/imageUrls')
     const image = await sharp({
       create: { width: 640, height: 480, channels: 3, background: '#123456' },
@@ -115,6 +125,36 @@ async function main() {
       1,
       'failed and temporary thumbnails are removed',
     )
+
+    const layerUrl = '/api/static/images/generated/layer.png'
+    assert.equal(workspacePreviewUrl(layerUrl), layerUrl + '?preview=true')
+    for (const suffix of ['.gif', '.svg']) {
+      assert.equal(workspacePreviewUrl(layerUrl + suffix), layerUrl + suffix)
+    }
+    assert.deepEqual(Buffer.from(await (await api.request(url + '?preview=true')).arrayBuffer()), image)
+    const layer = await sharp({
+      create: { width: 2048, height: 1024, channels: 4, background: '#e5804080' },
+    }).png().toBuffer()
+    await fs.writeFile(path.join(generated, 'layer.png'), layer)
+    const previewUrl = '/images/generated/layer.png?preview=true'
+    const previousEncodes = encodes
+    const previews = await Promise.all(Array.from({ length: 6 }, () => api.request(previewUrl)))
+    for (const preview of previews) {
+      assert.equal(preview.headers.get('Content-Type'), ffmpeg ? 'image/png' : 'image/webp')
+      const { info, data } = await sharp(Buffer.from(await preview.arrayBuffer())).raw().toBuffer({ resolveWithObject: true })
+      assert.deepEqual([info.width, info.height, info.channels], [960, 480, 4])
+      assert.ok(Math.abs(data[3] - 128) <= 1)
+    }
+    const cached = await api.request(previewUrl, { headers: { 'If-None-Match': previews[0].headers.get('etag')! } })
+    assert.equal(cached.status, 304)
+    if (ffmpeg) assert.equal(encodes, previousEncodes + 1)
+    assert.deepEqual(Buffer.from(await (await api.request('/images/generated/layer.png')).arrayBuffer()), layer)
+    const previewDir = path.join(root, 'images', 'thumb', 'preview')
+    await fs.writeFile(path.join(previewDir, 'orphan.png.png'), 'orphan')
+    await cleanupThumbnailCache()
+    assert.deepEqual(await fs.readdir(previewDir), [ffmpeg ? 'layer.png.png' : 'layer.png.webp'])
+    await deleteImageFile('generated', 'layer.png')
+    assert.deepEqual(await fs.readdir(previewDir), [])
 
     const largePath = path.join(generated, 'large.png')
     const large = await fs.open(largePath, 'w')

@@ -84,12 +84,13 @@ const staticApi = new Hono()
       'query',
       z.object({
         thumb: z.string().optional(),
+        preview: z.string().optional(),
         metadata: z.string().optional(),
       }),
     ),
     async (c) => {
       const { filename } = c.req.valid('param')
-      const { thumb, metadata } = c.req.valid('query')
+      const { thumb, metadata, preview } = c.req.valid('query')
       if (metadata === 'true') {
         const info = await getImageInfo('generated', filename)
         if (!info) return c.notFound()
@@ -101,6 +102,7 @@ const staticApi = new Hono()
         type: 'generated',
         filename,
         thumb: thumb === 'true',
+        preview: preview === 'true',
         headOnly: c.req.method === 'HEAD',
         ifNoneMatch: c.req.header('If-None-Match'),
         signal: c.req.raw.signal,

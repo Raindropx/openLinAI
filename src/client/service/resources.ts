@@ -39,7 +39,7 @@ export function subscribeResource(resource: Resource, listener: () => void) {
 function onVisible() { if (document.visibilityState === 'visible') refreshAll() }
 
 /** Retain successful data; serialize refreshes and reject obsolete responses. */
-export function createResourceCache<T>(resource: Resource, initialValue: T, load: () => Promise<T>) {
+export function createResourceCache<T>(resource: Resource, initialValue: T, load: (previous: T) => Promise<T>, refreshWindowMs = 0) {
   const useStore = create<{ data: T; loading: boolean; loaded: boolean; error: Error | null; version: number }>(() => ({ data: initialValue, loading: true, loaded: false, error: null, version: 0 }))
   let subscribers = 0
   let epoch = 0
@@ -56,7 +56,7 @@ export function createResourceCache<T>(resource: Resource, initialValue: T, load
           const round = epoch
           useStore.setState({ loading: !useStore.getState().loaded })
           try {
-            const data = await load()
+            const data = await load(useStore.getState().data)
             if (round === epoch && handled === requested) {
               useStore.setState((state) =>
                 state.loaded && Object.is(state.data, data)
@@ -75,9 +75,30 @@ export function createResourceCache<T>(resource: Resource, initialValue: T, load
     return running
   }
   const refresh = () => { void refreshAsync().catch(() => {}) }
+  let scheduled: ReturnType<typeof setTimeout> | undefined
+  const schedule = () => {
+    if (!refreshWindowMs) return refresh()
+    if (scheduled) return
+    scheduled = setTimeout(() => {
+      scheduled = undefined
+      refresh()
+    }, refreshWindowMs)
+  }
   const subscribe = () => {
-    if (subscribers++ === 0) { epoch++; unsubscribe = subscribeResource(resource, refresh); refresh() }
-    return () => { if (--subscribers === 0) { epoch++; unsubscribe?.(); unsubscribe = undefined } }
+    if (subscribers++ === 0) {
+      epoch++
+      unsubscribe = subscribeResource(resource, schedule)
+      refresh()
+    }
+    return () => {
+      if (--subscribers === 0) {
+        epoch++
+        unsubscribe?.()
+        unsubscribe = undefined
+        clearTimeout(scheduled)
+        scheduled = undefined
+      }
+    }
   }
   const useCache = (enabled = true) => {
     const state = useStore()
@@ -89,9 +110,9 @@ export function createResourceCache<T>(resource: Resource, initialValue: T, load
 
 const etagCache = new Map<string, { etag: string; data: unknown }>()
 
-export async function resourceData<T>(url: string, init?: RequestInit): Promise<T> {
+export async function resourceData<T>(url: string, init?: RequestInit, useEtag = true): Promise<T> {
   const method = (init?.method ?? 'GET').toUpperCase()
-  const cached = method === 'GET' ? etagCache.get(url) : undefined
+  const cached = useEtag && method === 'GET' ? etagCache.get(url) : undefined
   const headers = new Headers(init?.headers)
   if (cached?.etag && !headers.has('If-None-Match')) {
     headers.set('If-None-Match', cached.etag)
@@ -103,7 +124,7 @@ export async function resourceData<T>(url: string, init?: RequestInit): Promise<
   const result = await response.json()
   if (!response.ok || !result.success) throw new Error(result.error || `HTTP ${response.status}`)
   const etag = response.headers.get('etag')
-  if (method === 'GET' && etag) {
+  if (useEtag && method === 'GET' && etag) {
     if (etagCache.size >= 32 && !etagCache.has(url)) {
       const oldest = etagCache.keys().next().value
       if (oldest !== undefined) etagCache.delete(oldest)

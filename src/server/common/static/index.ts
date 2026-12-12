@@ -16,6 +16,8 @@ import { GENERATED_IMAGES_API_PATH, INPUT_IMAGES_API_PATH } from './enum'
 import {
   compressUploadImage,
   generateThumbnailFile,
+  generatePreviewFile,
+  PREVIEW_MAX_DIMENSION,
   getImageOutputExtension,
   getImageOutputMimeType,
   IMAGE_MAX_DIMENSION,
@@ -43,6 +45,7 @@ interface ServeImageOptions {
   type: ImageDirectoryType
   filename: string
   thumb?: boolean
+  preview?: boolean
   headOnly?: boolean
   ifNoneMatch?: string | null
   signal?: AbortSignal
@@ -132,22 +135,27 @@ async function withThumbnailLock<T>(
   }
 }
 
+type PreviewDimensions = { width: number; height: number }
+
+function previewPath(filename: string) {
+  const extension = getImageOutputExtension() === '.webp' ? '.webp' : '.png'
+  return path.join(THUMB_IMAGES_DIR, 'preview', filename + extension)
+}
+
 async function ensureThumbnail(
   sourcePath: string,
   thumbPath: string,
   signal?: AbortSignal,
+  preview?: PreviewDimensions,
 ): Promise<boolean> {
   if (signal?.aborted) return false
   const existing = thumbnailJobs.get(thumbPath)
   if (existing) {
     if (existing.attach(signal)) return existing.promise
     await existing.promise.catch(() => {})
-    return ensureThumbnail(sourcePath, thumbPath, signal)
+    return ensureThumbnail(sourcePath, thumbPath, signal, preview)
   }
-  const key = path.join(path.dirname(thumbPath), path.parse(thumbPath).name)
-  if (!thumbnailLocks.has(key) && (await fs.pathExists(thumbPath))) {
-    return true
-  }
+  // Register the shared job before the first await, including failed encodes.
 
   const controller = new AbortController()
   let unabortable = false
@@ -177,9 +185,9 @@ async function ensureThumbnail(
 
   const promise = withThumbnailLock(thumbPath, async () => {
     if (controller.signal.aborted) return false
-    if (!(await fs.pathExists(sourcePath))) return false
     if (await fs.pathExists(thumbPath)) return true
-    return writeThumbnail(sourcePath, thumbPath, controller.signal)
+    if (!(await fs.pathExists(sourcePath))) return false
+    return writeThumbnail(sourcePath, thumbPath, controller.signal, preview)
   })
   const entry: PendingThumbnailJob = { promise, attach }
   thumbnailJobs.set(thumbPath, entry)
@@ -196,13 +204,15 @@ async function writeThumbnail(
   sourcePath: string,
   thumbPath: string,
   signal?: AbortSignal,
+  preview?: PreviewDimensions,
 ): Promise<boolean> {
   if (signal?.aborted) return false
   await fs.ensureDir(path.dirname(thumbPath))
   // Publish only complete files; another request must never read a partial JPEG.
-  const temporary = `${thumbPath}.${crypto.randomUUID()}${getImageOutputExtension()}`
+  const temporary = `${thumbPath}.${crypto.randomUUID()}${path.extname(thumbPath)}`
   try {
-    await generateThumbnailFile(sourcePath, temporary, signal)
+    if (preview) await generatePreviewFile(sourcePath, temporary, preview, signal)
+    else await generateThumbnailFile(sourcePath, temporary, signal)
     if (!(await fs.pathExists(temporary)) || !(await fs.pathExists(sourcePath)))
       return false
     await fs.rename(temporary, thumbPath)
@@ -460,7 +470,18 @@ export async function serveImage(
 
   let filePath = sourcePath
   let contentType = getImageMimeType(filename)
-  if (thumb && !/\.(?:gif|svg)$/i.test(filename)) {
+  if (options.preview && type === 'generated' && !/\.(?:gif|svg)$/i.test(filename)) {
+    const info = await getImageInfo(type, filename)
+    if (!info) return null
+    const { width, height } = info
+    if (width && height && Math.max(width, height) > PREVIEW_MAX_DIMENSION) {
+      const preview = previewPath(filename)
+      if (await ensureThumbnail(sourcePath, preview, signal, { width, height })) {
+        filePath = preview
+        contentType = getImageMimeType(preview)
+      }
+    }
+  } else if (thumb && !/\.(?:gif|svg)$/i.test(filename)) {
     if (!(await fs.pathExists(sourcePath))) return null
     const thumbPath = getThumbnailPath(type, filename)
     if (await ensureThumbnail(sourcePath, thumbPath, signal)) {
@@ -570,6 +591,12 @@ export async function deleteImageFile(
   }
   await withThumbnailLock(thumbPath, async () => {
     await unlinkIfPresent(filePath)
+    if (type === 'generated') {
+      await withThumbnailLock(previewPath(filename), async () => {
+        for (const extension of ['.png', '.webp'])
+          await unlinkIfPresent(path.join(THUMB_IMAGES_DIR, 'preview', filename + extension))
+      })
+    }
     // Include old caches left by switching between Sharp and FFmpeg.
     for (const extension of ['.jpg', '.webp'])
       await unlinkIfPresent(
@@ -590,7 +617,7 @@ async function unlinkIfPresent(filename: string) {
 const THUMBNAIL_SWEEP_INTERVAL = 6 * 60 * 60 * 1000
 const TEMP_THUMBNAIL_MAX_AGE = 24 * 60 * 60 * 1000
 const TEMP_THUMBNAIL_PATTERN =
-  /^(.*\.(?:jpg|webp))\.[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.(?:jpg|webp)$/i
+  /^(.*\.(?:jpg|webp|png))\.[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.(?:jpg|webp|png)$/i
 let thumbnailSweep: Promise<{ removed: number }> | undefined
 
 /** Only cache files are removed. Original images and task records are untouched. */
@@ -602,8 +629,12 @@ export function cleanupThumbnailCache(): Promise<{ removed: number }> {
   return thumbnailSweep
 }
 
+function isCacheFile(category: string, name: string) {
+  return category === 'preview' ? /\.(png|webp)$/i.test(name) : /\.(jpg|webp)$/i.test(name)
+}
+
 async function sweepThumbnailCategory(
-  category: ImageDirectoryType | CustomThumbnailCategory,
+  category: ImageDirectoryType | CustomThumbnailCategory | 'preview',
   sourceDir: string,
   requireSourceDir: boolean,
 ) {
@@ -618,12 +649,13 @@ async function sweepThumbnailCategory(
     throw error
   }
   const sources = await fs.readdir(sourceDir)
-  const sourceStems = new Set(sources.map((name) => path.parse(name).name))
+  const sourceKey = (name: string) => category === 'preview' ? name : path.parse(name).name
+  const sourceStems = new Set(sources.map(sourceKey))
   const entries = await fs.readdir(thumbDir, { withFileTypes: true })
   for (const entry of entries) {
     if (!entry.isFile()) continue
     const temporary = TEMP_THUMBNAIL_PATTERN.exec(entry.name)
-    if (!temporary && !/\.(jpg|webp)$/i.test(entry.name)) continue
+    if (!temporary && !isCacheFile(category, entry.name)) continue
     const cacheName = temporary?.[1] ?? entry.name
     const stem = path.parse(cacheName).name
     if (!temporary && sourceStems.has(stem)) continue
@@ -646,7 +678,7 @@ async function sweepThumbnailCategory(
       if (currentSourceStat.mtimeMs !== sourceDirectoryMtime) {
         sourceStems.clear()
         for (const name of await fs.readdir(sourceDir))
-          sourceStems.add(path.parse(name).name)
+          sourceStems.add(sourceKey(name))
         sourceDirectoryMtime = currentSourceStat.mtimeMs
       }
       if (!temporary && sourceStems.has(stem)) return
@@ -663,6 +695,7 @@ async function sweepThumbnailCache() {
     // Fail closed if the primary source directory is unavailable (e.g. disconnected disk).
     removed += await sweepThumbnailCategory(type, getImageDirectory(type), true)
   }
+  removed += await sweepThumbnailCategory('preview', GENERATED_IMAGES_DIR, true)
   removed += await sweepThumbnailCategory(
     'studio',
     path.join(getDataDir(), 'studio', 'files'),
@@ -765,11 +798,12 @@ async function rebuildThumbnailCache(job: ThumbnailCacheStatus) {
     'input',
     'studio',
     'character-card',
+    'preview',
   ] as const) {
     const directory = path.join(THUMB_IMAGES_DIR, category)
     if (!(await fs.pathExists(directory))) continue
     for (const file of await fs.readdir(directory, { withFileTypes: true })) {
-      if (!file.isFile() || !/\.(jpg|webp)$/i.test(file.name)) continue
+      if (!file.isFile() || !isCacheFile(category, file.name)) continue
       const target = path.join(directory, file.name)
       const cacheName = TEMP_THUMBNAIL_PATTERN.exec(file.name)?.[1] ?? file.name
       await withThumbnailLock(path.join(directory, cacheName), async () => {

@@ -1,5 +1,4 @@
 import { assertInputImagesExist, withImageLifecycle } from '../image-lifecycle'
-import fs from 'fs-extra'
 import path from 'path'
 import { v4 as uuidv4 } from 'uuid'
 import { getDataDir } from '../data-dir'
@@ -37,24 +36,11 @@ type RenameFolderResult =
   | { status: 'same-name' }
 
 class TemplateManager {
-  private dataDir: string
-  private dbPath: string
-  private store: SafeJsonStore<TaskTemplate[]>
+  private store = new SafeJsonStore<TaskTemplate[]>(path.join(getDataDir(), 'templates.json'))
 
   constructor() {
-    this.dataDir = getDataDir()
-    this.dbPath = path.join(this.dataDir, 'templates.json')
-    this.store = new SafeJsonStore<TaskTemplate[]>(this.dbPath)
-    this.init()
-  }
-
-  private init() {
-    if (!fs.existsSync(this.dataDir)) {
-      fs.mkdirSync(this.dataDir, { recursive: true })
-    }
-    if (!fs.existsSync(this.dbPath)) {
-      // 首次启动：同步写入示例模板，避免 async addTemplate 在构造函数中未 await
-      const sample: TaskTemplate = {
+    this.store.initializeRecordsSync(() => [
+      {
         id: uuidv4(),
         title: '模板示例1',
         images: [],
@@ -62,23 +48,8 @@ class TemplateManager {
         usageType: 'image',
         aspectRatio: '16:9',
         createdAt: Date.now(),
-      }
-      fs.writeFileSync(this.dbPath, JSON.stringify([sample]), 'utf-8')
-      this.store.seedCacheSync([sample])
-      return
-    }
-
-    // 校验现有文件是否可解析，损坏则备份并重建
-    try {
-      const data = fs.readFileSync(this.dbPath, 'utf-8')
-      const parsed = JSON.parse(data) as TaskTemplate[]
-      this.store.seedCacheSync(parsed)
-    } catch (error) {
-      console.error('templates.json 解析失败，正在备份并重建:', error)
-      this.store.backupCorruptFileSync()
-      fs.writeFileSync(this.dbPath, JSON.stringify([]), 'utf-8')
-      this.store.seedCacheSync([])
-    }
+      },
+    ])
   }
 
   public async getTemplates(shared = false): Promise<TaskTemplate[]> {

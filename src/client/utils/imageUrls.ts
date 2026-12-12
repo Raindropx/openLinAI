@@ -1,7 +1,7 @@
 /** Only local image routes support thumbnails and lightweight metadata. */
 export function localImageVariant(
   src: string,
-  variant: 'thumb' | 'metadata',
+  variant: 'thumb' | 'metadata' | 'preview',
 ): string | undefined {
   const isStaticImage = /^\/api\/static\/images\/(generated|input)\/[^/?#]+(?:[?#]|$)/.test(src)
   const isCharacterCardThumb =
@@ -9,6 +9,7 @@ export function localImageVariant(
     /^\/api\/character-card\/[^/?#]+\/image(?:[?#]|$)/.test(src)
   if (!isStaticImage && !isCharacterCardThumb) return undefined
   const url = new URL(src, 'http://localhost')
+  url.searchParams.delete('preview')
   url.searchParams.delete('thumb')
   url.searchParams.delete('metadata')
   url.searchParams.set(variant, 'true')
@@ -18,6 +19,13 @@ export function localImageVariant(
 export function imageOutputFormatLabel(src: string): string | undefined {
   const [pathname] = src.split(/[?#]/, 1)
   return /\.(gif|svg)$/i.exec(pathname)?.[1].toUpperCase()
+}
+
+export function workspacePreviewUrl(src: string, version = '') {
+  if (!src.startsWith('/api/static/images/generated/') || imageOutputFormatLabel(src)) return src
+  const preview = localImageVariant(src, 'preview')
+  if (!preview) return src
+  return version ? `${preview}&cacheVersion=${encodeURIComponent(version)}` : preview
 }
 
 export const imageThumbnailUrl = (src: string, version = '') => {
