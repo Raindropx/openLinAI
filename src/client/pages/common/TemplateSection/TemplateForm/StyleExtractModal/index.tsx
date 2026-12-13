@@ -31,7 +31,7 @@ import {
 import { t, useAppLanguage } from '../../../../../i18n'
 import { localizeLlmPrompt } from '../../../../../prompts/localize'
 import { useGlobalStore } from '../../../../../store/global'
-import { imageBlobToUploadDataUrl } from '../../../../../utils/image'
+import { uploadInputImageFile, uploadInputImageFromUrl } from '../../../../../utils/uploadInputImage'
 import {
   openGallery,
   type GalleryImageSelection,
@@ -201,22 +201,6 @@ function parseAnalysis(content: string): StyleAnalysis {
   return record as unknown as StyleAnalysis
 }
 
-async function uploadDataUrl(image: string) {
-  const res = await client.api.static.images.upload.$post({ json: { image } })
-  const data = await res.json()
-  if (!data.success || !('url' in data)) {
-    throw new Error('error' in data ? String(data.error) : t('图片上传失败'))
-  }
-  return data.url
-}
-
-async function normalizeGalleryImage(image: GalleryImageSelection) {
-  if (image.type === 'input') return image.url
-  const response = await fetch(image.url)
-  if (!response.ok) throw new Error(t('图库图片读取失败'))
-  return uploadDataUrl(await imageBlobToUploadDataUrl(await response.blob()))
-}
-
 function composePrompt(
   analysis: StyleAnalysis,
   selected: Set<keyof StyleAnalysis>,
@@ -254,6 +238,9 @@ export function StyleExtractModal({
   const endpointId = resolveLlmEndpointId(llmEndpoints, styleExtractEndpointId)
   const [imageUrl, setImageUrl] = useState('')
   const [previewUrl, setPreviewUrl] = useState('')
+  useEffect(() => () => {
+    if (previewUrl.startsWith('blob:')) URL.revokeObjectURL(previewUrl)
+  }, [previewUrl])
   const [busy, setBusy] = useState(false)
   const [analysis, setAnalysis] = useState<StyleAnalysis>(EMPTY_ANALYSIS)
   const [selected, setSelected] = useState<Set<keyof StyleAnalysis>>(
@@ -303,9 +290,10 @@ export function StyleExtractModal({
     setResult('')
     setManualResult(false)
     try {
-      setPreviewUrl(selection.url)
-      const normalizedUrl = await normalizeGalleryImage(selection)
+      const normalizedUrl = selection.type === 'input'
+        ? selection.url : await uploadInputImageFromUrl(selection.url)
       if (imageOperationIdRef.current !== operationId) return
+      setPreviewUrl(selection.url)
       setImageUrl(normalizedUrl)
     } catch (error) {
       if (imageOperationIdRef.current !== operationId) return
@@ -329,11 +317,12 @@ export function StyleExtractModal({
     setResult('')
     setManualResult(false)
     try {
-      // 仅 WebP 在浏览器中转成 JPEG，避免依赖 OpenWrt FFmpeg 的 WebP 解码器。
-      const dataUrl = await imageBlobToUploadDataUrl(file)
-      if (imageOperationIdRef.current !== operationId) return false
-      setPreviewUrl(dataUrl)
-      const uploadedUrl = await uploadDataUrl(dataUrl)
+      const uploadedUrl = await uploadInputImageFile(file, {
+        onPrepared: (blob) => {
+          if (imageOperationIdRef.current === operationId)
+            setPreviewUrl(URL.createObjectURL(blob))
+        },
+      })
       if (imageOperationIdRef.current !== operationId) return false
       setImageUrl(uploadedUrl)
     } catch (error) {
@@ -483,7 +472,7 @@ export function StyleExtractModal({
                   {previewUrl ? (
                     <>
                       <AntImage
-                        src={previewUrl}
+                        src={previewUrl.startsWith('blob:') ? previewUrl : imageUrl || previewUrl}
                         alt={t('待分析图片')}
                         styles={{
                           root: {
@@ -498,7 +487,7 @@ export function StyleExtractModal({
                             objectFit: 'contain',
                           },
                         }}
-                        preview={{ mask: t('预览图片') }}
+                        preview={{ src: previewUrl, mask: t('预览图片') }}
                       />
                       <Button
                         type="text"

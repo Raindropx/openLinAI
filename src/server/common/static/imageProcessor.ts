@@ -1,4 +1,6 @@
 import { execFile, spawn } from 'child_process'
+import { Readable, type Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { promisify } from 'util'
 import zlib from 'zlib'
 import fs from 'fs-extra'
@@ -197,16 +199,73 @@ export async function compressUploadImage(
   maxDimension = IMAGE_MAX_DIMENSION,
 ): Promise<Buffer> {
   if (getBackend() === 'ffmpeg') {
-    return compressUploadWithFfmpeg(buffer, maxDimension)
+    return runQueuedFfmpegStdin(buffer, uploadFfmpegArgs(maxDimension))
   }
+  return (await uploadSharp(maxDimension, buffer)).toBuffer()
+}
+
+async function uploadSharp(maxDimension: number, buffer?: Buffer) {
   const sharp = (await import('sharp')).default
-  return sharp(buffer, { limitInputPixels: IMAGE_MAX_INPUT_PIXELS })
+  const options = { limitInputPixels: IMAGE_MAX_INPUT_PIXELS }
+  const encoder = buffer ? sharp(buffer, options) : sharp(options)
+  return encoder
     .resize(maxDimension, maxDimension, {
       fit: 'inside',
       withoutEnlargement: true,
     })
     .webp({ quality: IMAGE_COMPRESS_QUALITY })
-    .toBuffer()
+}
+
+/** Open the source only when its encoder is ready. Pipeline propagates backpressure
+ * and cancels the request/file stream on disconnect or a failed conversion. */
+export async function compressUploadStream(
+  openSource: () => Readable,
+  validate: Transform,
+  maxDimension = IMAGE_MAX_DIMENSION,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  signal?.throwIfAborted()
+  if (getBackend() !== 'ffmpeg') {
+    const encoder = await uploadSharp(maxDimension)
+    const chunks: Buffer[] = []
+    await pipeline(openSource(), validate, encoder, async (output) => {
+      for await (const chunk of output) chunks.push(chunk)
+    }, { signal })
+    return Buffer.concat(chunks)
+  }
+
+  return withFfmpegSlot(async () => {
+    const source = openSource()
+    const child = spawn(getFfmpegBin(), uploadFfmpegArgs(maxDimension), {
+      stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+    })
+    const chunks: Buffer[] = []
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+    const done = new Promise<void>((resolve, reject) => {
+      child.once('error', reject)
+      child.once('close', (code) => {
+        if (code === 0) resolve()
+        else reject(new Error('图片处理失败'))
+      })
+    })
+    const abort = () => { child.kill('SIGKILL') }
+    signal?.addEventListener('abort', abort, { once: true })
+    const timer = setTimeout(abort, 30000)
+    try {
+      await Promise.all([pipeline(source, validate, child.stdin, { signal }), done])
+      signal?.throwIfAborted()
+      if (!chunks.length) throw new Error('图片处理失败')
+      return Buffer.concat(chunks)
+    } catch (error) {
+      source.destroy()
+      abort()
+      await done.catch(() => {})
+      throw error
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+    }
+  }, true, signal)
 }
 
 /**
@@ -318,15 +377,12 @@ export async function padImageToExactDimensions(
     .toBuffer()
 }
 
-async function compressUploadWithFfmpeg(
-  buffer: Buffer,
-  maxDimension: number,
-): Promise<Buffer> {
+function uploadFfmpegArgs(maxDimension: number) {
   // 用原图尺寸与上限的较小值作为缩放框，确保只缩小、不放大。
   const scaleFilter =
     `scale='min(iw,${maxDimension})':` +
     `'min(ih,${maxDimension})':force_original_aspect_ratio=decrease`
-  return runQueuedFfmpegStdin(buffer, [
+  return [
     '-hide_banner',
     '-loglevel',
     'error',
@@ -347,7 +403,7 @@ async function compressUploadWithFfmpeg(
     '-f',
     'image2pipe',
     'pipe:1',
-  ])
+  ]
 }
 
 let fallbackCrcTable: Uint32Array | undefined

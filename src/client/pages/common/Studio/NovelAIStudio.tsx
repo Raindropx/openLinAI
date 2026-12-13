@@ -49,7 +49,7 @@ import { localizeLlmPrompt } from '../../../prompts/localize'
 import { useGlobalStore } from '../../../store/global'
 import { imageBlobToUploadDataUrl } from '../../../utils/image'
 import {
-  uploadInputImageBase64,
+  uploadInputImageFile,
   uploadInputImageFromUrl,
 } from '../../../utils/uploadInputImage'
 import { openGallery } from '../components/Gallery'
@@ -611,12 +611,9 @@ export function NovelAIStudio({
     }
     await stageReferenceImage(
       { name: file.name, source: '上传文件' },
-      async () => {
-        const image = await imageBlobToUploadDataUrl(file)
-        return uploadInputImageBase64(image, {
-          maxDimension: NOVELAI_REFERENCE_MAX_DIMENSION,
-        })
-      },
+      () => uploadInputImageFile(file, {
+        maxDimension: NOVELAI_REFERENCE_MAX_DIMENSION,
+      }),
     )
     return false
   }
@@ -1335,10 +1332,7 @@ export function NovelAIStudio({
                             try {
                               form.setFieldValue(
                                 ['preciseReference', 'imageUrl'],
-                                await uploadInputImageBase64(
-                                  await imageBlobToUploadDataUrl(file),
-                                  { maxDimension: 2048 },
-                                ),
+                                await uploadInputImageFile(file, { maxDimension: 2048 }),
                               )
                               saveDraft()
                             } catch (error) {

@@ -419,6 +419,10 @@ export async function uploadInputImageBuffer(
     options?.maxDimension ?? IMAGE_MAX_DIMENSION,
   )
 
+  return saveInputImage(outputBuffer)
+}
+
+export async function saveInputImage(outputBuffer: Buffer) {
   const hash = crypto.createHash('md5').update(outputBuffer).digest('hex')
   const filename = `${hash}${getImageOutputExtension()}`
   const filepath = path.join(INPUT_IMAGES_DIR, filename)

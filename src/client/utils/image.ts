@@ -25,8 +25,8 @@ function calculateRasterSize(width: number, height: number) {
   }
 }
 
-function imageBlobToRasterDataUrl(blob: Blob, mimeType = 'image/png') {
-  return new Promise<string>((resolve, reject) => {
+function rasterizeToPng(blob: Blob) {
+  return new Promise<Blob>((resolve, reject) => {
     const objectUrl = URL.createObjectURL(blob)
     const image = new Image()
 
@@ -42,13 +42,11 @@ function imageBlobToRasterDataUrl(blob: Blob, mimeType = 'image/png') {
         const context = canvas.getContext('2d')
         if (!context) throw new Error(t('浏览器无法转换图片'))
 
-        if (mimeType === 'image/jpeg') {
-          // JPEG 不支持透明通道，使用白色背景避免透明区域变黑。
-          context.fillStyle = '#fff'
-          context.fillRect(0, 0, canvas.width, canvas.height)
-        }
         context.drawImage(image, 0, 0, canvas.width, canvas.height)
-        resolve(canvas.toDataURL(mimeType, 0.92))
+        canvas.toBlob((result) => {
+          if (result) resolve(result)
+          else reject(new Error(t('浏览器无法转换图片')))
+        }, 'image/png')
       } catch (error) {
         reject(error)
       } finally {
@@ -69,9 +67,13 @@ function imageBlobToRasterDataUrl(blob: Blob, mimeType = 'image/png') {
  * 上传链路直接保留 PNG/JPEG。其他格式先由浏览器渲染为单帧 PNG：
  * 这会在 SVG 成为参考图前消除矢量内容，也避免将 NovelAI 不支持的格式原样透传。
  */
-export function imageBlobToUploadDataUrl(blob: Blob) {
+export async function imageBlobToUploadBlob(blob: Blob) {
   const mimeType = blob.type.split(';', 1)[0].trim().toLowerCase()
   return mimeType === 'image/png' || mimeType === 'image/jpeg'
-    ? imageBlobToDataUrl(blob)
-    : imageBlobToRasterDataUrl(blob)
+    ? blob
+    : rasterizeToPng(blob)
+}
+
+export async function imageBlobToUploadDataUrl(blob: Blob) {
+  return imageBlobToDataUrl(await imageBlobToUploadBlob(blob))
 }

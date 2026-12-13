@@ -4,9 +4,10 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { changePendingImages } from '../../../../hooks/usePendingImages'
 import { useRecentImages } from '../../../../hooks/useRecentImages'
 import { t, useAppLanguage } from '../../../../i18n'
-import { imageBlobToUploadDataUrl } from '../../../../utils/image'
+import { fetchLocalImageMetadata, localImageVariant } from '../../../../utils/imageUrls'
 import {
   uploadInputImageBase64,
+  uploadInputImageFile,
   uploadInputImageFromUrl,
 } from '../../../../utils/uploadInputImage'
 import {
@@ -153,17 +154,19 @@ export function ImageUpload({
   const handleUpload = async (file: File) => {
     handleUploadCountChange(1)
     try {
-      const uploadDataUrl = await imageBlobToUploadDataUrl(file)
-      if (latestValueRef.current.length === 0 && onFirstImageRatio) {
-        const img = new Image()
-        img.onload = () => {
-          const ratio = getClosestAspectRatio(img.width, img.height)
-          onFirstImageRatio(ratio)
-        }
-        img.src = uploadDataUrl
-      }
-
-      const url = await uploadInputImageBase64(uploadDataUrl)
+      const url = await uploadInputImageFile(file, {
+        onPrepared: (blob) => {
+          if (latestValueRef.current.length || !onFirstImageRatio) return
+          const src = URL.createObjectURL(blob)
+          const img = new Image()
+          img.onload = () => {
+            URL.revokeObjectURL(src)
+            onFirstImageRatio(getClosestAspectRatio(img.width, img.height))
+          }
+          img.onerror = () => URL.revokeObjectURL(src)
+          img.src = src
+        },
+      })
       const newUrls = [...latestValueRef.current, url]
       latestValueRef.current = newUrls
       onChange?.(newUrls)
@@ -265,22 +268,23 @@ export function ImageUpload({
                   return
                 }
 
-                if (latestValueRef.current.length === 0 && onFirstImageRatio) {
-                  const img = new Image()
-                  img.onload = () => {
-                    const ratio = getClosestAspectRatio(img.width, img.height)
-                    onFirstImageRatio(ratio)
-                  }
-                  img.src = images[0].url
-                }
-
                 handleUploadCountChange(images.length)
                 try {
-                  const processedUrls = await Promise.all(
-                    images.map(({ url, type }) =>
-                      type === 'generated' ? uploadInputImageFromUrl(url) : url,
-                    ),
-                  )
+                  const processedUrls: string[] = []
+                  for (const { url, type } of images) {
+                    processedUrls.push(type === 'generated' ? await uploadInputImageFromUrl(url) : url)
+                  }
+                  if (!latestValueRef.current.length && onFirstImageRatio) {
+                    const metadata = localImageVariant(images[0].url, 'metadata')
+                    const info = metadata && await fetchLocalImageMetadata(metadata).catch(() => null)
+                    if (info && info.width && info.height) {
+                      onFirstImageRatio(getClosestAspectRatio(info.width, info.height))
+                    } else {
+                      const img = new Image()
+                      img.onload = () => onFirstImageRatio(getClosestAspectRatio(img.width, img.height))
+                      img.src = processedUrls[0]
+                    }
+                  }
                   const newUrls = [...latestValueRef.current, ...processedUrls]
                   latestValueRef.current = newUrls
                   onChange?.(newUrls)
@@ -349,9 +353,7 @@ export function ImageUpload({
             beforeUpload={async (file) => {
               const target = replaceTarget
               if (target) {
-                await handleReplace(target, async () =>
-                  uploadInputImageBase64(await imageBlobToUploadDataUrl(file)),
-                )
+                await handleReplace(target, () => uploadInputImageFile(file))
               }
               return false
             }}

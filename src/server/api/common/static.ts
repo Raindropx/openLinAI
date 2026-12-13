@@ -1,5 +1,5 @@
 import { zValidator } from '@hono/zod-validator'
-import { Hono } from 'hono'
+import { Hono, type Context, type MiddlewareHandler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { z } from 'zod'
 import {
@@ -15,6 +15,42 @@ import {
   startThumbnailCacheRebuild,
   uploadInputImage,
 } from '../../common/static'
+
+import {
+  BrowserConversionRequired,
+  UploadBusyError,
+  uploadBinaryImage,
+  uploadLocalImage,
+  withReferenceUpload,
+} from '../../common/static/referenceUpload'
+
+const serializeUpload: MiddlewareHandler = async (c, next) => {
+  try {
+    await withReferenceUpload(async () => {
+      c.req.raw.signal.throwIfAborted()
+      await next()
+    })
+  } catch (error) {
+    if (error instanceof UploadBusyError)
+      return c.json({ success: false, error: error.message }, 503)
+    throw error
+  }
+}
+
+async function handleReference(c: Context, upload: () => Promise<{ url: string }>) {
+  try {
+    const { url } = await upload()
+    return c.json({ success: true, url })
+  } catch (error) {
+    if (error instanceof ImageUploadTooLargeError)
+      return c.json({ success: false, error: error.message }, 413)
+    if (error instanceof BrowserConversionRequired)
+      return c.json({ success: false, browserConversion: true }, 415)
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT')
+      return c.json({ success: false, error: '图片不存在或地址无效' }, 404)
+    return c.json({ success: false, error: '图片处理失败' }, 400)
+  }
+}
 
 const staticApi = new Hono()
   .get('/images/references', async (c) => {
@@ -34,7 +70,33 @@ const staticApi = new Hono()
     )
   })
   .post(
+    '/images/upload-binary',
+    zValidator('query', z.object({
+      maxDimension: z.coerce.number().int().min(64).max(2048).optional(),
+    })),
+    serializeUpload,
+    (c) => {
+      const { maxDimension } = c.req.valid('query')
+      return handleReference(c, () => uploadBinaryImage(c.req.raw, maxDimension))
+    },
+  )
+  .post(
+    '/images/from-local',
+    serializeUpload,
+    bodyLimit({ maxSize: 2048 }),
+    zValidator('json', z.object({
+      source: z.enum(['generated', 'input', 'studio']),
+      id: z.string().min(1).max(255),
+      maxDimension: z.number().int().min(64).max(2048).optional(),
+    })),
+    (c) => {
+      const { source, id, maxDimension } = c.req.valid('json')
+      return handleReference(c, () => uploadLocalImage(source, id, maxDimension, c.req.raw.signal))
+    },
+  )
+  .post(
     '/images/upload',
+    serializeUpload,
     bodyLimit({
       maxSize: IMAGE_UPLOAD_REQUEST_MAX_BYTES,
       onError: (c) =>

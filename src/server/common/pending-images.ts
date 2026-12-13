@@ -18,7 +18,8 @@ export async function getPendingImages(shared = false) {
 
 /** Apply intents on the server; concurrent devices cannot overwrite one another's lists. */
 export async function changePendingImages(action: 'add' | 'remove', urls: string[]) {
-  return withImageLifecycle(async () => {
+  // Do not hold the image lifecycle lock while waiting behind a network upload.
+  const apply = () => withImageLifecycle(async () => {
     await getPendingImages(true)
     const normalized: string[] = []
     if (action === 'add') {
@@ -31,12 +32,16 @@ export async function changePendingImages(action: 'add' | 'remove', urls: string
       for (const url of urls) {
         if (pattern.test(url)) normalized.push(url)
         else {
-          const { uploadInputImageBuffer } = await import('./static')
           const filename = url.slice(url.lastIndexOf('/') + 1)
-          const source = path.join(getDataDir(), 'images', 'generated', filename)
-          const buffer = await fs.readFile(source)
-          const uploaded = await uploadInputImageBuffer(buffer, { maxDimension: 2048 })
-          normalized.push(uploaded.url)
+          if (/\.(png|jpe?g)$/i.test(filename)) {
+            const { uploadLocalImage } = await import('./static/referenceUpload')
+            normalized.push((await uploadLocalImage('generated', filename, 2048)).url)
+          } else {
+            const { uploadInputImageBuffer } = await import('./static')
+            const source = path.join(getDataDir(), 'images', 'generated', filename)
+            const uploaded = await uploadInputImageBuffer(await fs.readFile(source), { maxDimension: 2048 })
+            normalized.push(uploaded.url)
+          }
         }
       }
     } else normalized.push(...urls.filter((url) => pattern.test(url)))
@@ -49,4 +54,9 @@ export async function changePendingImages(action: 'add' | 'remove', urls: string
       { copyOnWrite: true },
     )
   })
+  if (action === 'add' && urls.some((url) => !pattern.test(url))) {
+    const { withReferenceUpload } = await import('./static/referenceUpload')
+    return withReferenceUpload(apply)
+  }
+  return apply()
 }

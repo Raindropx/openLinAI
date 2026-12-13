@@ -26,9 +26,8 @@ import {
 } from '../../../../shared/video'
 import { useTasks } from '../../../hooks/useTasks'
 import { t, useAppLanguage } from '../../../i18n'
-import { imageBlobToUploadDataUrl } from '../../../utils/image'
 import {
-  uploadInputImageBase64,
+  uploadInputImageFile,
   uploadInputImageFromUrl,
 } from '../../../utils/uploadInputImage'
 import { openGallery } from '../components/Gallery'
@@ -579,11 +578,7 @@ export function VideoStudio({
                             message.error(t('参考图不能超过 16 MiB'))
                             return false
                           }
-                          void stageReference(async () =>
-                            uploadInputImageBase64(
-                              await imageBlobToUploadDataUrl(file),
-                            ),
-                          )
+                          void stageReference(() => uploadInputImageFile(file))
                           return false
                         }}
                       >
