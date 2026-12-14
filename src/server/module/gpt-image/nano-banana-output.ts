@@ -1,14 +1,14 @@
 import type { GptImageOptions } from '../../../shared/gpt-image-options'
 import { decodeImageRgba } from '../../common/static/imageProcessor'
 import { readImageHeaderDimensions } from './generation-metadata'
-import { buildNanoBananaGifPrompt, encodeNanoBananaGif } from './nano-banana-gif'
+import { buildSpriteSheetPrompt, encodeSpriteSheetGif } from './sprite-sheet-gif'
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 
 export function nanoBananaPrompt(prompt: string, options?: GptImageOptions) {
   switch (options?.outputFormat) {
     case 'gif':
-      return buildNanoBananaGifPrompt(prompt, options)
+      return buildSpriteSheetPrompt(prompt, options)
     case 'layers':
       return [
         'Decompose the single input image into 3 to 6 separate full-canvas layers. Return the opaque, clean inpainted background first, then the isolated foreground elements as individual transparent PNGs in bottom-to-top stacking order.',
@@ -46,11 +46,13 @@ export function nanoBananaNativeConfig(
 }
 
 export async function processNanoBananaOutput(buffers: Buffer[], options?: GptImageOptions) {
+  // Generic sheets are decoded and checked once at persistence, including alpha.
+  if (options?.outputFormat === 'sheet-gif') return buffers
   if (options?.outputFormat === 'gif') {
     const [sheet] = buffers
     if (buffers.length !== 1 || (!isPng(sheet) && !isJpeg(sheet)))
       throw new Error('Nano Banana 3 未返回单张 PNG 或 JPEG 帧图，无法合成 GIF')
-    return [await encodeNanoBananaGif(sheet, options)]
+    return [await encodeSpriteSheetGif(sheet, options)]
   }
   if (options?.outputFormat === 'layers') {
     const [background, ...foreground] = buffers

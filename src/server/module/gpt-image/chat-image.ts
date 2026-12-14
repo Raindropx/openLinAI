@@ -354,6 +354,7 @@ async function runHandleChatImageGeneration(options: {
               generatedAt: new Date().toISOString(),
             }
           : undefined,
+        template.gptImageOptions,
       )
       if (filenames.length === 0) {
         throw new Error('模型返回的图片格式不受支持或下载失败')

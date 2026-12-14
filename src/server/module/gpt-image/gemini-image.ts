@@ -115,7 +115,7 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
         const result = await generateGeminiImage(request, options.apiKey)
         usages.push(result.usage)
         if (result.responseId) requestIds.push(result.responseId)
-        const saved = await persistImageBuffers(result.buffers, metadata, template.gptImageOptions?.outputFormat)
+        const saved = await persistImageBuffers(result.buffers, metadata, template.gptImageOptions)
         if (!saved.length) throw new Error('Gemini 返回的图片无法保存')
         filenames.push(...saved)
         await taskManager.updateTask(task.id, {

@@ -4,13 +4,14 @@ import {
   GPT_IMAGE_GIF_DEFAULT_FRAME_MS,
   GPT_IMAGE_GIF_MAX_FRAMES,
   gptImageSvgRestriction,
-  supportsGptImageOptions,
   nanoBanana3Provider,
+  supportsGptImageOptions,
   validateGptImageOptions,
   type GptImageOptions,
 } from '../../../../../shared/gpt-image-options'
 import { useEnabledImageEndpoints } from '../../../../hooks/useEnabledImageEndpoints'
 import { t, useAppLanguage } from '../../../../i18n'
+import { LocalSheetGif } from './LocalSheetGif'
 
 export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
   useAppLanguage()
@@ -22,17 +23,25 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
   const n = Form.useWatch('n', form) || 1
   const endpoints = useEnabledImageEndpoints()
   const endpoint = endpoints.find((item) => item.id === endpointId)
-  const nanoBanana3 =
-    endpoint && nanoBanana3Provider(endpoint, imageCount > 0)
-  const supported =
-    endpoint && supportsGptImageOptions(endpoint, imageCount > 0)
+  const nanoBanana3 = endpoint && nanoBanana3Provider(endpoint, imageCount > 0)
+  const nativeOptions =
+    endpoint &&
+    !nanoBanana3 &&
+    supportsGptImageOptions(endpoint, imageCount > 0)
   const hasOptions =
     options && Object.values(options).some((value) => value !== undefined)
-  if (!supported && !hasOptions) return null
+  if (!endpoint && !hasOptions) return null
   const error =
     endpoint && validateGptImageOptions(options, endpoint, imageCount, n)
-  const format = options?.outputFormat || (nanoBanana3 ? undefined : 'png')
-  const layered = Boolean(nanoBanana3 && (format === 'svg' || format === 'layers'))
+  const format = options?.outputFormat
+  const sheet = format === 'sheet-gif'
+  const animated = format === 'gif' || sheet
+  const gridSize = Math.ceil(
+    Math.sqrt(options?.frameCount ?? GPT_IMAGE_GIF_DEFAULT_FRAMES),
+  )
+  const layered = Boolean(
+    nanoBanana3 && (format === 'svg' || format === 'layers'),
+  )
   const svgRestriction =
     endpoint && gptImageSvgRestriction(endpoint, imageCount > 0)
 
@@ -41,8 +50,7 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
       {error && (
         <Alert className="col-span-2" type="warning" title={t(error)} />
       )}
-      {(!supported ||
-        (error && (nanoBanana3 || options?.transparentBackground))) && (
+      {(!endpoint || error) && (
         <Button
           className="col-span-2"
           onClick={() => form.setFieldValue('gptImageOptions', {})}
@@ -50,7 +58,7 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
           {t('使用默认输出')}
         </Button>
       )}
-      {supported && (
+      {endpoint && (
         <>
           <Form.Item
             name={['gptImageOptions', 'outputFormat']}
@@ -58,36 +66,44 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
             className="mb-0!"
           >
             <Select
-              placeholder={nanoBanana3 ? t('模型默认') : 'PNG'}
-              allowClear={Boolean(nanoBanana3)}
-              options={
-                nanoBanana3
+              placeholder={nativeOptions ? 'PNG' : t('模型默认')}
+              allowClear
+              options={[
+                ...(nativeOptions
                   ? [
-                      { value: 'gif', label: t('GIF 动图') },
-                      { value: 'svg', label: t('分层 SVG') },
-                      ...(nanoBanana3 === 'spicyapi' ? [] : [
-                        { value: 'layers', label: t('位图拆层') },
-                      ]),
-                    ]
-                  : [
                       { value: 'png', label: 'PNG' },
                       { value: 'jpeg', label: 'JPEG' },
                       { value: 'webp', label: 'WebP' },
-                      {
-                        value: 'gif',
-                        label: t('GIF 动图'),
-                      },
+                      { value: 'gif', label: t('原生 GIF') },
                       {
                         value: 'svg',
                         label: t('SVG 矢量图'),
                         disabled: Boolean(svgRestriction),
                       },
                     ]
-              }
+                  : []),
+                { value: 'sheet-gif', label: t('通用 GIF（帧图合成）') },
+                ...(nanoBanana3
+                  ? [
+                      ...(format === 'gif'
+                        ? [{ value: 'gif', label: t('GIF 动图') }]
+                        : []),
+                      { value: 'svg', label: t('分层 SVG') },
+                      ...(nanoBanana3 === 'spicyapi'
+                        ? []
+                        : [{ value: 'layers', label: t('位图拆层') }]),
+                    ]
+                  : []),
+              ]}
               onChange={(value) => {
                 if (value !== 'svg')
                   form.setFieldValue(['gptImageOptions', 'svgModel'], undefined)
-                if (value !== 'gif') {
+                if (value !== 'sheet-gif')
+                  form.setFieldValue(
+                    ['gptImageOptions', 'keepSheet'],
+                    undefined,
+                  )
+                if (value !== 'gif' && value !== 'sheet-gif') {
                   form.setFieldValue(
                     ['gptImageOptions', 'frameCount'],
                     undefined,
@@ -100,7 +116,10 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
                 if (value === 'svg' || value === 'layers') {
                   form.setFieldValue('n', 1)
                   if (nanoBanana3)
-                    form.setFieldValue(['gptImageOptions', 'transparentBackground'], undefined)
+                    form.setFieldValue(
+                      ['gptImageOptions', 'transparentBackground'],
+                      undefined,
+                    )
                 }
               }}
             />
@@ -116,7 +135,7 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
               <Switch />
             </Form.Item>
           )}
-          {!nanoBanana3 && (
+          {nativeOptions && (
             <Form.Item
               name={['gptImageOptions', 'complexity']}
               label={t('规划复杂度')}
@@ -133,14 +152,16 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
               />
             </Form.Item>
           )}
-          {!nanoBanana3 && svgRestriction && error !== svgRestriction && (
+          {nativeOptions && svgRestriction && error !== svgRestriction && (
             <div className="col-span-2 text-xs text-slate-400">
               {t(svgRestriction)}
             </div>
           )}
           {format === 'layers' && nanoBanana3 && (
             <div className="col-span-2 text-xs text-slate-400">
-              {t('上传一张图，在提示词中写明要拆出的元素。结果按背景、前景顺序保存为独立图片，每层单独计费。')}
+              {t(
+                '上传一张图，在提示词中写明要拆出的元素。结果按背景、前景顺序保存为独立图片，每层单独计费。',
+              )}
             </div>
           )}
           {layered && format === 'svg' && (
@@ -150,7 +171,7 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
                 : t('使用 1K 或 2K 生成可编辑的分层 SVG，可添加参考图。')}
             </div>
           )}
-          {format === 'gif' && (
+          {animated && (
             <>
               <Form.Item
                 name={['gptImageOptions', 'frameCount']}
@@ -184,7 +205,7 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
                 />
               </Form.Item>
               <div className="col-span-2 text-xs text-slate-400">
-                {nanoBanana3
+                {sheet || nanoBanana3
                   ? t(
                       '分辨率指整张帧图，单帧裁切后会更小。默认 9 帧、每帧 200 毫秒，支持静态参考图；GIF 透明度只有全透和不透两档。',
                     )
@@ -192,9 +213,42 @@ export function GptImageOutputOptions({ imageCount }: { imageCount: number }) {
                       '支持静态参考图。默认 9 帧、每帧 200 毫秒，帧数可设为 2–16。GIF 尺寸由模型自动选择，预览保留动画；请在提示词中描述动作和循环。',
                     )}
               </div>
+              {sheet && (
+                <>
+                  <Form.Item
+                    name={['gptImageOptions', 'keepSheet']}
+                    label={t('保留原始帧图')}
+                    valuePropName="checked"
+                    getValueFromEvent={(checked: boolean) =>
+                      checked || undefined
+                    }
+                    preserve={false}
+                    className="mb-0!"
+                  >
+                    <Switch />
+                  </Form.Item>
+                  <LocalSheetGif
+                    initial={{
+                      frameCount:
+                        options?.frameCount ?? GPT_IMAGE_GIF_DEFAULT_FRAMES,
+                      delay:
+                        options?.frameDurationMs ??
+                        GPT_IMAGE_GIF_DEFAULT_FRAME_MS,
+                      columns: gridSize,
+                      rows: gridSize,
+                    }}
+                  />
+                  <div className="col-span-2 text-xs text-slate-400">
+                    {t(
+                      '每张动图生成一张 {0}×{0} 帧图，按行切帧。请描述循环动作。模型画偏网格时可能切错，保留帧图可供重新合成。',
+                      [String(gridSize)],
+                    )}
+                  </div>
+                </>
+              )}
             </>
           )}
-          {!nanoBanana3 && format === 'svg' && (
+          {nativeOptions && format === 'svg' && (
             <div className="col-span-2">
               <Form.Item
                 name={['gptImageOptions', 'svgModel']}

@@ -51,6 +51,10 @@ async function main() {
         data: { quota: 1500000, used_quota: 250000 },
       })
     }
+    if (req.url === '/sheet.png') {
+      res.writeHead(200, { 'Content-Type': 'image/png' })
+      return res.end(sheetPng)
+    }
     if (req.url === '/image.png') {
       res.writeHead(200, { 'Content-Type': 'image/png' })
       return res.end(image)
@@ -124,6 +128,8 @@ async function main() {
         ],
       })
     }
+    if (body.model?.startsWith('seedream-') && body.prompt.startsWith('Create one sprite sheet'))
+      return json({ data: [{ url: 'https://api.laozhang.ai/sheet.png' }] })
     if (body.model?.startsWith('seedream-'))
       return json({ data: [{ url: 'https://api.laozhang.ai/image.png' }] })
     return json({
@@ -560,6 +566,29 @@ async function main() {
     assert.equal(submissions.at(-1)!.body.size, '2048x2048')
     assert.equal(submissions.at(-1)!.body.quality, undefined)
     assert.equal(submissions.at(-1)!.body.stream, undefined)
+    const seedream = { ...endpoint, model: 'seedream-4-5-251128' }
+    const sheetOptions = { outputFormat: 'sheet-gif', frameCount: 3, frameDurationMs: 110, keepSheet: true }
+    const beforeSheet = submissions.length
+    for (const images of [[], ['/api/static/input/reference.png']]) {
+      const result = await trial({ prompt: 'wave', images, size: '4k', gptImageOptions: sheetOptions }, seedream)
+      assert.equal(result.success, true, result.error)
+      assert.equal(result.outputUrls.length, 2)
+      const sent = submissions.at(-1)!.body
+      assert.equal(sent.model, seedream.model)
+      assert.match(sent.prompt, /2 by 2 grid[\s\S]*3 consecutive frames[\s\S]*wave/)
+      assert.equal(sent.size, '4096x4096')
+      assert.equal(sent.output_format, undefined)
+      assert.equal(sent.frame_count, undefined)
+      assert.equal(sent.frame_duration_ms, undefined)
+      assert.equal(Boolean(sent.image), Boolean(images.length))
+      const meta = await sharp(await savedOutput(result.outputUrls[0]), { animated: true }).metadata()
+      assert.deepEqual([meta.format, meta.width, meta.pageHeight, meta.loop, meta.delay], ['gif', 2, 2, 0, [110, 110, 110]])
+      assert.deepEqual(await savedOutput(result.outputUrls[1]), sheetPng)
+      assert.deepEqual((await getTask(result.taskId)).rawTemplate.gptImageOptions, sheetOptions)
+    }
+    for (const extra of [{ outputFormat: 'svg' }, { transparentBackground: true }, { complexity: 'low' }])
+      assert.equal((await trial({ gptImageOptions: { ...sheetOptions, ...extra } }, seedream)).success, false)
+    assert.equal(submissions.length, beforeSheet + 2)
     const multi = await trial({ prompt: 'partial', n: 2 })
     assert.equal(multi.success, true)
     assert.equal(multi.outputUrls.length, 1)

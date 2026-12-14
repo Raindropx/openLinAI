@@ -10,7 +10,7 @@ import { logger } from '../utils/logger'
 import { GptImageQuality, GptImageSize } from './enum'
 import {
   decodeImageBase64,
-  persistImageBuffer,
+  persistGeneratedImage,
   persistImages,
   readImageAsDataUrl,
 } from './image-files'
@@ -337,14 +337,15 @@ async function runHandleOpenRouterImageGeneration(options: {
           const raw = item.b64_json
           item.b64_json = undefined
           const buffer = decodeImageBase64(raw)
-          const saved = await persistImageBuffer(
+          const saved = await persistGeneratedImage(
             buffer,
             item.media_type || 'image/png',
             metadata,
+            template.gptImageOptions,
           )
-          if (saved) filenames.push(saved)
+          filenames.push(...saved)
         } else if (item.url) {
-          const saved = await persistImages([item.url], metadata)
+          const saved = await persistImages([item.url], metadata, template.gptImageOptions)
           filenames.push(...saved)
         }
       }

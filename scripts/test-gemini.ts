@@ -305,6 +305,13 @@ async function main() {
     const gif = await sharp(path.join(GENERATED_IMAGES_DIR, path.basename(animated.data.outputUrls[0])), { animated: true }).metadata()
     assert.deepEqual(gif.delay, [140, 140, 140, 140])
     assert.equal(gif.loop, 0)
+    const sheetResult = await bananaTrial({ gptImageOptions: {
+      outputFormat: 'sheet-gif', frameCount: 4, transparentBackground: true, keepSheet: true,
+    } })
+    assert.equal(sheetResult.status, 200, sheetResult.data.error)
+    assert.deepEqual(sheetResult.data.outputUrls.map((url: string) => path.extname(url)), ['.gif', '.png'])
+    assert.equal(calls.at(-1)!.body.generationConfig.imageConfig.background, 'TRANSPARENT')
+    assert.equal(calls.at(-1)!.body.contents[0].parts[0].text.split('Create one sprite sheet').length, 2)
     const grouped = await bananaTrial({
       images: ['/api/static/input/reference.png'],
       gptImageOptions: { outputFormat: 'layers' },

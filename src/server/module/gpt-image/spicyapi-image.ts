@@ -178,9 +178,9 @@ async function runHandleSpicyImageGeneration(options: {
           }
           if (svg && !buffers.length) throw new Error('SpicyAPI Nano Banana 3 未返回分层 SVG')
           const processed = await processNanoBananaOutput(buffers, output)
-          persisted = await persistImageBuffers(processed, metadata, output?.outputFormat)
+          persisted = await persistImageBuffers(processed, metadata, output)
         } else {
-          persisted = await persistImages(result.urls, metadata)
+          persisted = await persistImages(result.urls, metadata, template.gptImageOptions)
         }
         if (!persisted.length)
           throw new Error(`SpicyAPI 任务 ${result.taskId} 图片下载或保存失败`)

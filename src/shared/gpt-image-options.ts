@@ -12,12 +12,13 @@ export const GPT_IMAGE_GIF_MAX_FRAMES = 16
 export const GPT_IMAGE_GIF_DEFAULT_FRAMES = 9
 export const GPT_IMAGE_GIF_DEFAULT_FRAME_MS = 200
 export const gptImageOptionsSchema = z.object({
-  outputFormat: z.enum(['png', 'jpeg', 'webp', 'gif', 'svg', 'layers']).optional(),
+  outputFormat: z.enum(['png', 'jpeg', 'webp', 'gif', 'sheet-gif', 'svg', 'layers']).optional(),
   complexity: z.enum(['low', 'medium', 'high']).optional(),
   svgModel: z.string().trim().max(200).optional(),
   frameCount: z.number().int().min(2).max(GPT_IMAGE_GIF_MAX_FRAMES).optional(),
   frameDurationMs: z.number().int().min(20).max(2000).multipleOf(10).optional(),
   transparentBackground: z.boolean().optional(),
+  keepSheet: z.boolean().optional(),
 })
 export type GptImageOptions = z.infer<typeof gptImageOptionsSchema>
 
@@ -98,7 +99,11 @@ export function validateGptImageOptions(
     return
   if (!gptImageOptionsSchema.safeParse(options).success)
     return '图片输出参数无效'
-  if (!supportsGptImageOptions(endpoint, imageCount > 0))
+  const sheet = options.outputFormat === 'sheet-gif'
+  if (!sheet && options.keepSheet !== undefined)
+    return '保留原始帧图仅适用于通用 GIF'
+  const supported = supportsGptImageOptions(endpoint, imageCount > 0)
+  if (!supported && (!sheet || options.complexity))
     return '当前端点或模型不支持所选图片输出参数'
   const provider = nanoBanana3Provider(endpoint, imageCount > 0)
   const format = options.outputFormat
@@ -109,7 +114,7 @@ export function validateGptImageOptions(
         ? 'SpicyAPI Nano Banana 3 最多使用 10 张参考图'
         : '该 Nano Banana 模型最多使用 14 张参考图'
     if (
-      (format && !['gif', 'svg', 'layers'].includes(format)) ||
+      (format && !['gif', 'sheet-gif', 'svg', 'layers'].includes(format)) ||
       options.complexity ||
       options.svgModel
     )
@@ -122,7 +127,7 @@ export function validateGptImageOptions(
       if (n !== 1) return '位图拆层每次只提交一组'
     }
   } else {
-    if (imageCount > 16) return 'GPT Image 最多支持 16 张参考图'
+    if (supported && imageCount > 16) return 'GPT Image 最多支持 16 张参考图'
     if (options.transparentBackground !== undefined)
       return '按任务设置透明背景需要 Nano Banana 3'
     if (format === 'layers') return '位图拆层需要支持该功能的 Nano Banana 3 端点'
@@ -135,7 +140,7 @@ export function validateGptImageOptions(
   if (options.outputFormat !== 'svg' && options.svgModel?.trim())
     return 'SVG 作者模型仅适用于 SVG 输出'
   if (
-    options.outputFormat !== 'gif' &&
+    !sheet && options.outputFormat !== 'gif' &&
     (options.frameCount !== undefined || options.frameDurationMs !== undefined)
   )
     return '动画参数仅适用于 GIF 输出'
@@ -143,7 +148,7 @@ export function validateGptImageOptions(
 
 export function gptImageRequestParams(options?: GptImageOptions) {
   return {
-    ...(options?.outputFormat && options.outputFormat !== 'layers'
+    ...(options?.outputFormat && options.outputFormat !== 'layers' && options.outputFormat !== 'sheet-gif'
       ? { output_format: options.outputFormat }
       : {}),
     ...(options?.complexity ? { complexity: options.complexity } : {}),

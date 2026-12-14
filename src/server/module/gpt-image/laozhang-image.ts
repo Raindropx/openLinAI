@@ -13,7 +13,7 @@ import { taskManager, type Task } from '../../common/task-manager'
 import type { TaskTemplate } from '../../common/template-manager'
 import { logger } from '../utils/logger'
 import type { GptImageQuality, GptImageSize } from './enum'
-import { persistImageBuffer, persistImages } from './image-files'
+import { persistGeneratedImage, persistImages } from './image-files'
 import { buildPromptWithAspectRatio } from './index'
 import {
   buildLaoZhangImageRequest,
@@ -122,19 +122,19 @@ async function runHandleLaoZhangImageGeneration(
         const saved: string[] = []
         for (const item of extracted) {
           if (item.kind === 'buffer') {
-            const filename = await persistImageBuffer(
+            const names = await persistGeneratedImage(
               item.buffer,
               item.mimeHint,
               metadata,
-              gptImageOptions?.outputFormat,
+              gptImageOptions,
             )
-            if (filename) saved.push(filename)
+            saved.push(...names)
           } else {
             saved.push(
               ...(await persistImages(
                 [item.url],
                 metadata,
-                gptImageOptions?.outputFormat,
+                gptImageOptions,
               )),
             )
           }

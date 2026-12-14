@@ -540,24 +540,25 @@ async function runHandleNovelAIImageGeneration(options: {
           output = embedPngTextMetadata(output, key, value)
       }
       const filenames = await persistImageBuffers(
-      [output],
-      writeMetadata
-        ? {
-            prompt,
-            originalPrompt,
-            model,
-            engine: 'novelai-images',
-            title: template.title,
-            endpointName,
-            requestedSize: size,
-            aspectRatio: template.aspectRatio || '1:1',
-            quality,
-            referenceImageCount: originalImage ? 1 : 0,
-            generatedAt: new Date().toISOString(),
-            novelai: snapshot,
-          }
-        : undefined,
-    )
+        [output],
+        writeMetadata
+          ? {
+              prompt,
+              originalPrompt,
+              model,
+              engine: 'novelai-images',
+              title: template.title,
+              endpointName,
+              requestedSize: size,
+              aspectRatio: template.aspectRatio || '1:1',
+              quality,
+              referenceImageCount: originalImage ? 1 : 0,
+              generatedAt: new Date().toISOString(),
+              novelai: snapshot,
+            }
+          : undefined,
+        template.gptImageOptions,
+      )
       if (filenames.length === 0) throw new Error('NovelAI 返回的图片格式不受支持或落盘失败')
       outputUrls.push(...filenames.map((filename) => `${GENERATED_IMAGES_API_PATH}/${filename}`))
       if (snapshot) snapshots.push(snapshot)

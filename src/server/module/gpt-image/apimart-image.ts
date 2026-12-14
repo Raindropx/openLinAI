@@ -109,7 +109,7 @@ async function runHandleAPIMartImageGeneration(options: {
           },
         })
         costs.push(result.cost)
-        const persisted = await persistImages(result.urls, metadata)
+        const persisted = await persistImages(result.urls, metadata, template.gptImageOptions)
         if (!persisted.length)
           throw new Error(`APImart 任务 ${result.taskId} 图片下载或保存失败`)
         filenames.push(...persisted)

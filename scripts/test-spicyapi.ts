@@ -190,7 +190,7 @@ async function main() {
           output: {
             assets: job.model === SPICY_NANO_BANANA_3_SVG
               ? [{ mime: 'image/svg+xml', url: 'https://storage.test/banana.svg' }]
-              : [{ mime: 'image/png', url: job.input.background === 'transparent'
+              : [{ mime: 'image/png', url: job.input.background === 'transparent' || prompt.startsWith('Create one sprite sheet')
                 ? 'https://storage.test/banana.png' : 'https://storage.test/result' }],
           },
           cost: '0.03',
@@ -464,6 +464,25 @@ async function main() {
           },
         },
       })
+    }
+    const seedJobs = jobs.size
+    const seedGif = await handleSpicyImageGeneration({
+      ...endpoint, model: seedream, editModel: seedream.replace('/text-to-image', '/edit'),
+      spicyLoras: undefined, spicySeed: undefined, spicyResolution: undefined,
+      template: { ...template, gptImageOptions: { outputFormat: 'sheet-gif', frameCount: 4 } },
+      size: '2k', quality: 'medium',
+    })
+    assert.equal(seedGif.data.success, true, JSON.stringify(seedGif.data))
+    assert.equal(jobs.size, seedJobs + 1)
+    const seedInput = [...jobs.values()].at(-1).input
+    assert.equal(seedInput.output_format, 'png')
+    assert.equal(seedInput.resolution, '2k')
+    assert.deepEqual(seedInput.image_urls, ['spicy://f/file-1'])
+    assert.match(seedInput.prompt, /2 by 2 grid/)
+    if (seedGif.data.success) {
+      assert.equal(seedGif.data.outputUrls.length, 1)
+      const file = path.join(GENERATED_IMAGES_DIR, path.basename(seedGif.data.outputUrls[0]))
+      assert.deepEqual((await sharp(file, { animated: true }).metadata()).delay, [200, 200, 200, 200])
     }
     const banana = {
       ...endpoint, id: 'spicy-banana', model: SPICY_NANO_BANANA_3_GENERATE,

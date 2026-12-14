@@ -443,6 +443,7 @@ async function runHandleVeniceImageGeneration(options: {
             generatedAt: new Date().toISOString(),
           }
         : undefined,
+      template.gptImageOptions,
     )
     if (filenames.length === 0) {
       throw new Error('Venice 返回的图片格式不受支持或落盘失败')

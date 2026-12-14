@@ -458,9 +458,9 @@ export function TemplateForm({
   const outputFormat = Form.useWatch(['gptImageOptions', 'outputFormat'], form)
   const outputEndpointId = Form.useWatch('endpointId', form)
   const outputEndpoint = endpoints.find((item) => item.id === outputEndpointId)
-  const isGif = outputFormat === 'gif'
+  const isGif = outputFormat === 'gif' || outputFormat === 'sheet-gif'
   const bananaProvider = outputEndpoint && nanoBanana3Provider(outputEndpoint, imageUrls.length > 0)
-  const isSheetGif = isGif && bananaProvider
+  const isSheetGif = outputFormat === 'sheet-gif' || (isGif && bananaProvider)
   const bananaSvg = outputFormat === 'svg' && bananaProvider
   const spicySvg = bananaSvg && bananaProvider === 'spicyapi'
 

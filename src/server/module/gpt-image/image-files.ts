@@ -3,6 +3,7 @@ import fs from 'fs-extra'
 import { writeGenerationImage } from '../../common/image-lifecycle'
 import path from 'path'
 import type { GptImageOptions } from '../../../shared/gpt-image-options'
+import { encodeSpriteSheetGif } from './sprite-sheet-gif'
 import { fetchWithTimeout } from '../utils/fetch'
 import { logger } from '../utils/logger'
 import {
@@ -162,7 +163,7 @@ async function normalizeImageBuffer(
   return { buffer: sanitizeSvg(buffer), format }
 }
 
-export async function persistImageBuffer(
+async function persistImageBuffer(
   sourceBuffer: Buffer,
   mimeHint: string | null,
   generationMetadata?: GenerationMetadataInput,
@@ -245,20 +246,39 @@ export function decodeImageBase64(value: string): Buffer {
   return buffer
 }
 
+// Always process the actual bytes, including URL downloads and tasks without metadata.
+// Keep the original as an ordinary task output so backup, download and deletion work together.
+export async function persistGeneratedImage(
+  buffer: Buffer,
+  mimeHint: string | null,
+  metadata?: GenerationMetadataInput,
+  options?: GptImageOptions,
+): Promise<string[]> {
+  if (options?.outputFormat !== 'sheet-gif') {
+    const name = await persistImageBuffer(buffer, mimeHint, metadata, options?.outputFormat)
+    return name ? [name] : []
+  }
+  const format = detectImageFormat(buffer)?.extension
+  if (format !== 'png' && format !== 'jpg' && format !== 'webp')
+    throw new Error('通用 GIF 需要 PNG、JPEG 或 WebP 帧图')
+  const gif = await encodeSpriteSheetGif(buffer, options)
+  const info = metadata && { ...metadata, gptImageOptions: options }
+  const name = await persistImageBuffer(gif, null, info, 'gif')
+  if (!name) throw new Error('GIF 保存失败')
+  if (!options.keepSheet) return [name]
+  const sheet = await persistImageBuffer(buffer, null)
+  if (!sheet) throw new Error('原始帧图保存失败')
+  return [name, sheet]
+}
+
 export async function persistImageBuffers(
   buffers: Buffer[],
   generationMetadata?: GenerationMetadataInput,
-  requestedFormat?: GptImageOptions['outputFormat'],
+  options?: GptImageOptions,
 ): Promise<string[]> {
   const filenames: string[] = []
   for (const buffer of buffers) {
-    const filename = await persistImageBuffer(
-      buffer,
-      null,
-      generationMetadata,
-      requestedFormat,
-    )
-    if (filename) filenames.push(filename)
+    filenames.push(...await persistGeneratedImage(buffer, null, generationMetadata, options))
   }
   return filenames
 }
@@ -279,7 +299,7 @@ export async function downloadGeneratedImage(url: string) {
 export async function persistImages(
   imageUrls: string[],
   generationMetadata?: GenerationMetadataInput,
-  requestedFormat?: GptImageOptions['outputFormat'],
+  options?: GptImageOptions,
 ): Promise<string[]> {
   const filenames: string[] = []
   for (const url of imageUrls) {
@@ -298,13 +318,7 @@ export async function persistImages(
       buffer = result.buffer
     }
 
-    const filename = await persistImageBuffer(
-      buffer,
-      mimeHint,
-      generationMetadata,
-      requestedFormat,
-    )
-    if (filename) filenames.push(filename)
+    filenames.push(...await persistGeneratedImage(buffer, mimeHint, generationMetadata, options))
   }
   return filenames
 }

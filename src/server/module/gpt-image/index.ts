@@ -18,6 +18,7 @@ import { fetchImageBill, getBillingRequestId } from './billing'
 import { GptImageModeration, GptImageQuality, GptImageSize } from './enum'
 import type { GenerationMetadataInput } from './generation-metadata'
 import { decodeImageBase64, persistImageBuffers } from './image-files'
+import { buildSpriteSheetPrompt } from './sprite-sheet-gif'
 import { estimatePollinationsImageBilling } from './pollinations-billing'
 
 interface GPTImageResponse {
@@ -255,7 +256,9 @@ export function buildPromptWithAspectRatio(template: TaskTemplate): string {
         : GPT2_QUALITY_OPTIMIZATION_PROMPT_ZH,
     )
   }
-  return prompt
+  return template.gptImageOptions?.outputFormat === 'sheet-gif'
+    ? buildSpriteSheetPrompt(prompt, template.gptImageOptions)
+    : prompt
 }
 
 function calculateSize(aspectRatio: string, baseSize: GptImageSize): string {
@@ -413,7 +416,7 @@ async function generateGPTImageNew(options: GenerateGPTImageOptions) {
         const saved = await persistImageBuffers(
           [imageBuffer],
           generationMetadata,
-          options.gptImageOptions?.outputFormat,
+          options.gptImageOptions,
         )
         filenames.push(...saved)
       }
@@ -496,7 +499,8 @@ async function runHandleImageGeneration(options: {
     const startTime = Date.now()
 
     const imagePaths: string[] = []
-    let filenames: string[] = []
+    const filenames: string[] = []
+    let generatedCount = 0
     let usage: GPTImageResponse['usage'] | undefined
     const requestIds: string[] = []
     let missingRequestId = false
@@ -556,6 +560,9 @@ async function runHandleImageGeneration(options: {
               : undefined,
           })
           filenames.push(...res.filenames)
+          generatedCount += template.gptImageOptions?.keepSheet
+            ? res.filenames.filter((name) => name.endsWith('.gif')).length
+            : res.filenames.length
           usage = mergeUsage(usage, res.usage)
           if (res.requestId) requestIds.push(res.requestId)
           else missingRequestId = true
@@ -567,9 +574,9 @@ async function runHandleImageGeneration(options: {
       if (filenames.length === 0) {
         throw requestErrors[0] || new Error('Image API returned no images')
       }
-      if (requestCounts.length > 1 && filenames.length < requestedCount) {
+      if (requestCounts.length > 1 && generatedCount < requestedCount) {
         logger.warn(
-          `Pollinations returned ${filenames.length}/${requestedCount} images`,
+          `Pollinations returned ${generatedCount}/${requestedCount} images`,
         )
       }
       logger.info('GPT image generated successfully')
@@ -599,7 +606,7 @@ async function runHandleImageGeneration(options: {
           baseURL,
           model: activeModel,
           usage,
-          imageCount: filenames.length,
+          imageCount: generatedCount,
         })
       : undefined
     const isDragonApi = (() => {

@@ -422,6 +422,25 @@ async function main() {
       'Invalid combinations must never submit billable requests',
     )
 
+    for (const model of ['gpt-image-2', 'gpt-image-2.6-flare']) {
+      updateConfig({ endpoints: [{ ...endpoint, model }] })
+      const before = requests.length
+      const sheet = await post('/trial', {
+        ...base, size: '2k', gptImageOptions: { outputFormat: 'sheet-gif', frameCount: 4 },
+      })
+      const result = await sheet.json() as any
+      assert.equal(sheet.status, 200, JSON.stringify(result))
+      assert.equal(requests.length, before + 1)
+      const request = requests.at(-1)!
+      assert.equal(request.output_format, undefined)
+      assert.equal(request.frame_count, undefined)
+      assert.equal(request.size, '2048x2048')
+      assert.match(String(request.prompt), /2 by 2 grid/)
+      assert.equal(result.outputUrls.length, 1)
+      const file = path.join(root, 'images', 'generated', path.basename(result.outputUrls[0]))
+      assert.equal((await sharp(file, { animated: true }).metadata()).pages, 4)
+    }
+    updateConfig({ endpoints: [{ ...endpoint, model: 'gpt-image-2' }] })
     assert.equal((await post('/trial', base)).status, 200)
     for (const key of [
       'output_format',
