@@ -188,7 +188,7 @@ async function main() {
     assert.equal(pixels[(150 * 768 + 150) * 4 + 3], 255)
     assert.equal(pixels[(300 * 768 + 300) * 4 + 3], 128)
     const { makeNovelAIInpaintOpaque } = await import('../src/server/module/gpt-image/novelai-inpaint-result')
-    assert.equal(makeNovelAIInpaintOpaque(generated, mask, 'transparent background'), generated)
+    assert.equal(await makeNovelAIInpaintOpaque(generated, mask, 'transparent background'), generated)
     let archivedComment = false
     for (let offset = 8; offset + 12 <= generated.length;) {
       const size = generated.readUInt32BE(offset)

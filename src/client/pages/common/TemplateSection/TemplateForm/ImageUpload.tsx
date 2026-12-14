@@ -30,43 +30,14 @@ interface ImageUploadProps {
   value?: string[]
   onChange?: (urls: string[]) => void
   onUploadingChange?: (isUploading: boolean) => void
-  onFirstImageRatio?: (ratio: string) => void
-}
-
-const ASPECT_RATIOS = [
-  { label: '21:9', value: '21:9', ratio: 21 / 9 },
-  { label: '2:1', value: '2:1', ratio: 2 / 1 },
-  { label: '16:9', value: '16:9', ratio: 16 / 9 },
-  { label: '3:2', value: '3:2', ratio: 3 / 2 },
-  { label: '4:3', value: '4:3', ratio: 4 / 3 },
-  { label: '1:1', value: '1:1', ratio: 1 / 1 },
-  { label: '3:4', value: '3:4', ratio: 3 / 4 },
-  { label: '2:3', value: '2:3', ratio: 2 / 3 },
-  { label: '9:16', value: '9:16', ratio: 9 / 16 },
-  { label: '1:2', value: '1:2', ratio: 1 / 2 },
-  { label: '9:21', value: '9:21', ratio: 9 / 21 },
-]
-
-function getClosestAspectRatio(width: number, height: number) {
-  const targetRatio = width / height
-  let closest = ASPECT_RATIOS[0]
-  let minDiff = Math.abs(targetRatio - closest.ratio)
-
-  for (let i = 1; i < ASPECT_RATIOS.length; i++) {
-    const diff = Math.abs(targetRatio - ASPECT_RATIOS[i].ratio)
-    if (diff < minDiff) {
-      closest = ASPECT_RATIOS[i]
-      minDiff = diff
-    }
-  }
-  return closest.value
+  onFirstImageSize?: (width: number, height: number) => void
 }
 
 export function ImageUpload({
   value = [],
   onChange,
   onUploadingChange,
-  onFirstImageRatio,
+  onFirstImageSize,
 }: ImageUploadProps) {
   useAppLanguage()
 
@@ -156,12 +127,12 @@ export function ImageUpload({
     try {
       const url = await uploadInputImageFile(file, {
         onPrepared: (blob) => {
-          if (latestValueRef.current.length || !onFirstImageRatio) return
+          if (latestValueRef.current.length || !onFirstImageSize) return
           const src = URL.createObjectURL(blob)
           const img = new Image()
           img.onload = () => {
             URL.revokeObjectURL(src)
-            onFirstImageRatio(getClosestAspectRatio(img.width, img.height))
+            onFirstImageSize(img.width, img.height)
           }
           img.onerror = () => URL.revokeObjectURL(src)
           img.src = src
@@ -274,14 +245,14 @@ export function ImageUpload({
                   for (const { url, type } of images) {
                     processedUrls.push(type === 'generated' ? await uploadInputImageFromUrl(url) : url)
                   }
-                  if (!latestValueRef.current.length && onFirstImageRatio) {
+                  if (!latestValueRef.current.length && onFirstImageSize) {
                     const metadata = localImageVariant(images[0].url, 'metadata')
                     const info = metadata && await fetchLocalImageMetadata(metadata).catch(() => null)
                     if (info && info.width && info.height) {
-                      onFirstImageRatio(getClosestAspectRatio(info.width, info.height))
+                      onFirstImageSize(info.width, info.height)
                     } else {
                       const img = new Image()
-                      img.onload = () => onFirstImageRatio(getClosestAspectRatio(img.width, img.height))
+                      img.onload = () => onFirstImageSize(img.width, img.height)
                       img.src = processedUrls[0]
                     }
                   }

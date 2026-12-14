@@ -12,6 +12,7 @@ import {
   nanoBanana3Provider,
   validateGptImageOptions,
 } from '../../../../../shared/gpt-image-options'
+import { imageRatioError } from '../../../../../shared/image-ratios'
 import type { AppType } from '../../../../../server'
 import type { TaskTemplate } from '../../../../../server/common/template-manager'
 import type {
@@ -252,8 +253,9 @@ export function TemplateForm({
     }
     const gptImageOptions = form.getFieldValue('gptImageOptions')
     const endpoint = endpoints.find((item) => item.id === endpointId)
-    const optionsError = endpoint && validateGptImageOptions(
-      gptImageOptions, endpoint, imageUrls.length, n,
+    const optionsError = endpoint && (
+      imageRatioError(endpoint, imageUrls.length > 0, aspectRatio) ||
+      validateGptImageOptions(gptImageOptions, endpoint, imageUrls.length, n)
     )
     if (optionsError) {
       message.warning(t(optionsError))

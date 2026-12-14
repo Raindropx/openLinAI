@@ -3,6 +3,7 @@ import { withImageGeneration } from '../../common/image-lifecycle'
 import fs from 'fs-extra'
 import OpenAI, { toFile } from 'openai'
 import path from 'path'
+import { gptFourFiveSize, isFourFiveRatio } from '../../../shared/image-ratios'
 import { isGptImageModel } from '../../../shared/gpt-image'
 import {
   gptImageRequestParams,
@@ -266,6 +267,7 @@ function calculateSize(aspectRatio: string, baseSize: GptImageSize): string {
   if (aspectRatio === 'auto') {
     return 'auto'
   }
+  if (isFourFiveRatio(aspectRatio)) return gptFourFiveSize(aspectRatio, baseSize)
   const [wStr, hStr] = aspectRatio.split(':')
   const wRatio = parseInt(wStr, 10)
   const hRatio = parseInt(hStr, 10)

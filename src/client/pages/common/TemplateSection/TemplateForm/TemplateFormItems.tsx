@@ -6,9 +6,7 @@ import {
 import { Button, Checkbox, Form, Input, InputNumber, Select } from 'antd'
 import classnames from 'classnames'
 import React, { lazy, Suspense, useEffect, useState } from 'react'
-import { geminiImageCapabilities } from '../../../../../shared/gemini'
-import { nanoBanana3Provider } from '../../../../../shared/gpt-image-options'
-import { NANO_BANANA_3_EXTRA_RATIOS } from '../../../../../shared/laozhang'
+import { closestImageRatio, imageRatioError, imageRatioOptions } from '../../../../../shared/image-ratios'
 import {
   resolveImageEndpointId,
   useEnabledImageEndpoints,
@@ -127,54 +125,27 @@ function TitleFormItem({ className }: { className?: string }) {
   )
 }
 
-function AspectRatioFormItem({ className }: { className?: string }) {
+function AspectRatioFormItem({ editing }: { editing: boolean }) {
   useAppLanguage()
   const endpoints = useEnabledImageEndpoints()
   const form = Form.useFormInstance()
   const endpointId = Form.useWatch('endpointId', form)
-  const images = Form.useWatch('images', form) as string[] | undefined
   const format = Form.useWatch(['gptImageOptions', 'outputFormat'], form)
+  const ratio = Form.useWatch('aspectRatio', form)
   const endpoint = endpoints.find((item) => item.id === endpointId)
-  const nanoBanana3 =
-    endpoint && nanoBanana3Provider(endpoint, Boolean(images?.length))
-  let geminiRatios: string[] | undefined
-  if (endpoint?.engine === 'gemini-images') {
-    try {
-      geminiRatios = geminiImageCapabilities(
-        images?.length ? endpoint.editModel || endpoint.model : endpoint.model,
-      ).ratios
-    } catch { /* An invalid manual model ID is reported on submission. */ }
-  }
+  const error = endpoint && imageRatioError(endpoint, editing, ratio)
 
   return (
     <Form.Item
       name="aspectRatio"
       label={t('比例')}
-      className={className}
+      className="mb-2! min-w-0"
       rules={[{ required: true, message: t('请选择比例') }]}
+      {...(error ? { validateStatus: 'error', help: t(error) } : {})}
     >
       <Select
         disabled={format === 'layers'}
-        options={[
-          { label: '21:9', value: '21:9' },
-          { label: '2:1', value: '2:1' },
-          { label: '16:9', value: '16:9' },
-          { label: '3:2', value: '3:2' },
-          { label: '4:3', value: '4:3' },
-          { label: '1:1', value: '1:1' },
-          { label: '3:4', value: '3:4' },
-          { label: '2:3', value: '2:3' },
-          { label: '9:16', value: '9:16' },
-          { label: '1:2', value: '1:2' },
-          { label: '9:21', value: '9:21' },
-          ...NANO_BANANA_3_EXTRA_RATIOS.filter(
-            (ratio) => nanoBanana3 || geminiRatios?.includes(ratio),
-          ).map((ratio) => ({ label: ratio, value: ratio })),
-          { label: 'Auto', value: 'auto' },
-        ].map((option) => ({
-          ...option,
-          disabled: Boolean(geminiRatios && option.value !== 'auto' && !geminiRatios.includes(option.value)),
-        }))}
+        options={imageRatioOptions(endpoint, editing)}
       />
     </Form.Item>
   )
@@ -371,7 +342,7 @@ export function TemplateFormFields({
       <div className="grid min-w-0 grid-cols-2 gap-x-3">
         <TitleFormItem className="col-span-2 min-w-0" />
         <FolderFormItem className="mb-2! min-w-0" />
-        <AspectRatioFormItem className="mb-2! min-w-0" />
+        <AspectRatioFormItem editing={imageUrls.length > 0} />
         <PromptOptionsFormItem className="col-span-2 mb-6" />
       </div>
 
@@ -383,10 +354,13 @@ export function TemplateFormFields({
             onUploadingChange={(isUploading) =>
               setUploadingCount(isUploading ? 1 : 0)
             }
-            onFirstImageRatio={
+            onFirstImageSize={
               (gptImageSettings.autoSelectAspectRatioFromReference ?? true)
-                ? (ratio) => {
-                    form.setFieldsValue({ aspectRatio: ratio })
+                ? (width, height) => {
+                    form.setFieldValue(
+                      'aspectRatio',
+                      closestImageRatio(width, height, selectedEndpoint),
+                    )
                   }
                 : undefined
             }

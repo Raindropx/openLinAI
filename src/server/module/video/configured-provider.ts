@@ -84,6 +84,19 @@ export async function readVideoInputImage(raw: string) {
   }
 }
 
+/** Both Comfy adapters use a 32-pixel grid. */
+export function comfyVideoDimensions(short: number, ratio: string) {
+  const [w, h] = ratio.split(':').map(Number)
+  if (ratio === '4:5' || ratio === '5:4') {
+    const unit = Math.max(1, Math.round(short / (4 * 32))) * 32
+    return { width: w * unit, height: h * unit }
+  }
+  return {
+    width: Math.max(32, Math.round((w >= h ? (short * w) / h : short) / 32) * 32),
+    height: Math.max(32, Math.round((w >= h ? short : (short * h) / w) / 32) * 32),
+  }
+}
+
 export function buildVideoBody(
   endpoint: StoredVideoEndpoint,
   input: VideoRequest,
@@ -326,10 +339,9 @@ export function buildVideoBody(
           referenceAudios,
         })
       else if (engine === 'minimax-h3-comfy') {
-        const [w, h] = input.aspectRatio.split(':').map(Number)
-        const short = parseInt(input.resolution)
-        const width = Math.round((w >= h ? (short * w) / h : short) / 32) * 32
-        const height = Math.round((w >= h ? short : (short * h) / w) / 32) * 32
+        const { width, height } = comfyVideoDimensions(
+          parseInt(input.resolution), input.aspectRatio,
+        )
         if (width > 1344 || height > 1344)
           throw new Error('Civitai H3 Comfy 宽高不能超过 1344')
         delete value.resolution
@@ -376,7 +388,11 @@ export function buildVideoBody(
         model: input.model,
         prompt: input.prompt,
         seconds: String(input.durationSeconds),
-        size: input.aspectRatio === '9:16' ? '720x1280' : '1280x720',
+        size: ({
+          '9:16': '720x1280',
+          '4:5': '720x900',
+          '5:4': '900x720',
+        } as Record<string, string>)[input.aspectRatio] ?? '1280x720',
       }
     default:
       throw new Error('视频协议不支持直接构造请求')

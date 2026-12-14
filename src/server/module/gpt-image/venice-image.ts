@@ -1,6 +1,7 @@
 import { withImageGeneration } from '../../common/image-lifecycle'
 import fs from 'fs-extra'
 import path from 'path'
+import { fourFiveDimensions, isFourFiveRatio } from '../../../shared/image-ratios'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
 import { taskManager, type Task } from '../../common/task-manager'
@@ -99,6 +100,8 @@ function calculateWidthHeight(
   let width = ratio >= 1 ? longEdge : longEdge * ratio
   let height = ratio >= 1 ? longEdge / ratio : longEdge
   const safeDivisor = Math.max(1, Math.floor(divisor))
+  if (isFourFiveRatio(aspectRatio))
+    return fourFiveDimensions(aspectRatio, longEdge, safeDivisor)
   width = Math.max(safeDivisor, Math.round(width / safeDivisor) * safeDivisor)
   height = Math.max(
     safeDivisor,
@@ -125,7 +128,18 @@ function buildModelParameters(options: {
     ? quality
     : undefined
 
-  if (aspectRatio !== 'auto' && mappedAspectRatio !== aspectRatio) {
+  const canSetDimensions =
+    options.allowWidthHeight &&
+    !constraints?.aspectRatios?.length &&
+    !constraints?.resolutions?.length
+  if (
+    isFourFiveRatio(aspectRatio) &&
+    !canSetDimensions &&
+    mappedAspectRatio !== aspectRatio
+  )
+    throw new Error(`Venice 当前模型不支持比例 ${aspectRatio}`)
+
+  if (!canSetDimensions && aspectRatio !== 'auto' && mappedAspectRatio !== aspectRatio) {
     logger.info(
       `Venice model does not support aspect ratio ${aspectRatio}; using ${mappedAspectRatio || 'pixel dimensions'}`,
     )
@@ -136,16 +150,9 @@ function buildModelParameters(options: {
     )
   }
 
-  const widthHeight =
-    options.allowWidthHeight &&
-    !constraints?.aspectRatios?.length &&
-    !constraints?.resolutions?.length
-      ? calculateWidthHeight(
-          aspectRatio,
-          size,
-          constraints?.widthHeightDivisor,
-        )
-      : undefined
+  const widthHeight = canSetDimensions
+    ? calculateWidthHeight(aspectRatio, size, constraints?.widthHeightDivisor)
+    : undefined
 
   return {
     ...(mappedAspectRatio ? { aspect_ratio: mappedAspectRatio } : {}),

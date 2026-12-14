@@ -1,6 +1,7 @@
 import fs from 'fs-extra'
 import { openAsBlob } from 'node:fs'
 import path from 'path'
+import { fourFiveDimensions, gptFourFiveSize, isFourFiveRatio } from '../../../shared/image-ratios'
 import {
   gptImageRequestParams,
   validateGptImageOptions,
@@ -59,6 +60,7 @@ export function laoZhangApiRoot(baseURL: string) {
 
 export function laoZhangImageSize(aspectRatio: string, size: GptImageSize) {
   if (aspectRatio === 'auto') return 'auto'
+  if (isFourFiveRatio(aspectRatio)) return gptFourFiveSize(aspectRatio, size)
   const [w, h] = aspectRatio.split(':').map(Number)
   if (
     !(w > 0 && h > 0) ||
@@ -114,6 +116,10 @@ export function laoZhangSeedreamSize(
   )
     throw new Error('Seedream 的宽高比必须在 1:16 到 16:1 之间')
   const edge = size === '1k' ? 1024 : size === '2k' ? 2048 : 4096
+  if (isFourFiveRatio(aspectRatio)) {
+    const { width, height } = fourFiveDimensions(aspectRatio, edge * Math.sqrt(5 / 4), 16)
+    return `${width}x${height}`
+  }
   // Area-based dimensions preserve the requested ratio and Seedream's pixel limits.
   return `${Math.floor(Math.sqrt(edge * edge * ratio) / 16) * 16}x${Math.floor(Math.sqrt((edge * edge) / ratio) / 16) * 16}`
 }

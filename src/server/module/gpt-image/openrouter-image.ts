@@ -1,6 +1,7 @@
 import { withImageGeneration } from '../../common/image-lifecycle'
 import fs from 'fs-extra'
 import path from 'path'
+import { isFourFiveRatio } from '../../../shared/image-ratios'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
 import { taskManager, type Task } from '../../common/task-manager'
@@ -139,6 +140,8 @@ function buildSupportedParameters(options: {
       `Model ${model.id} does not support resolution ${size.toUpperCase()}`,
     )
   }
+  if (isFourFiveRatio(aspectRatio) && !ratio)
+    throw new Error(`OpenRouter 模型 ${model.id} 不支持比例 ${aspectRatio}`)
   if (supported.aspect_ratio && !ratio) {
     logger.info(
       `Model ${model.id} does not support aspect ratio ${aspectRatio}`,

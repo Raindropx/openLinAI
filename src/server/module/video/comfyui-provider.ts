@@ -3,7 +3,7 @@ import { comfyVideoSchema } from '../../../shared/comfyui-video'
 import type { VideoRequest, VideoResult } from '../../../shared/video'
 import type { StoredVideoEndpoint } from '../../common/video-endpoint-settings'
 import { videoApiJson, videoApiMedia, type Json } from './api-transport'
-import { readVideoInputImage } from './configured-provider'
+import { comfyVideoDimensions, readVideoInputImage } from './configured-provider'
 import type { VideoProvider } from './providers'
 import type { VideoRangeRequest } from './remote'
 
@@ -66,17 +66,9 @@ export class ComfyVideoProvider implements VideoProvider {
       const ratio = /^(\d+):(\d+)$/.exec(input.aspectRatio)
       if (!match || !ratio || !Number(ratio[1]) || !Number(ratio[2]))
         throw new Error('宽高映射需要如 720p 的分辨率和 16:9 的比例')
-      const short = Number(match[1]),
-        w = Number(ratio[1]),
-        h = Number(ratio[2])
-      values.width = Math.max(
-        32,
-        Math.round((w >= h ? (short * w) / h : short) / 32) * 32,
-      )
-      values.height = Math.max(
-        32,
-        Math.round((w >= h ? short : (short * h) / w) / 32) * 32,
-      )
+      const { width, height } = comfyVideoDimensions(Number(match[1]), input.aspectRatio)
+      values.width = width
+      values.height = height
       if (Math.max(values.width, values.height) > 16384)
         throw new Error('视频宽高映射超出范围')
     }

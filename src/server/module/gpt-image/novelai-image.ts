@@ -2,6 +2,7 @@ import { withImageGeneration } from '../../common/image-lifecycle'
 import fs from 'fs-extra'
 import JSZip from 'jszip'
 import path from 'path'
+import { fourFiveDimensions, isFourFiveRatio } from '../../../shared/image-ratios'
 import type {
   NovelAICharacterPrompt,
   NovelAIGenerationSnapshot,
@@ -48,6 +49,10 @@ function nearest64(value: number) {
 }
 
 function calculateNovelAISize(aspectRatio: string, size: GptImageSize) {
+  if (isFourFiveRatio(aspectRatio)) {
+    // Nearest 5 × 64 long edge, capped at a 1536 px short edge.
+    return fourFiveDimensions(aspectRatio, size === '1k' ? 960 : size === '2k' ? 1600 : 1920, 64)
+  }
   const [widthPart, heightPart] = aspectRatio.split(':').map(Number)
   const ratio = widthPart > 0 && heightPart > 0 ? widthPart / heightPart : 1
   const longEdge = size === '1k' ? 1024 : size === '2k' ? 1536 : 2048

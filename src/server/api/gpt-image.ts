@@ -6,6 +6,7 @@ import {
   gptImageOptionsSchema,
   validateGptImageOptions,
 } from '../../shared/gpt-image-options'
+import { imageRatioError } from '../../shared/image-ratios'
 import { usesLaoZhangImages } from '../../shared/laozhang'
 import { spicyBaseURL } from '../../shared/spicyapi'
 import { getConfig, getEndpointById, type GptImageEndpoint } from '../common/config'
@@ -100,7 +101,9 @@ function generateImage(
     existingTask?: Task
   },
 ) {
-  const optionsError = validateGptImageOptions(
+  const optionsError = imageRatioError(
+    endpoint, input.template.images.length > 0, input.template.aspectRatio,
+  ) || validateGptImageOptions(
     input.template.gptImageOptions, endpoint, input.template.images.length, input.template.n,
   )
   if (optionsError)

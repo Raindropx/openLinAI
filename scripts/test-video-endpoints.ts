@@ -27,6 +27,7 @@ async function main() {
     const {
       ConfiguredVideoProvider,
       buildVideoBody,
+      comfyVideoDimensions,
       normalizeVideoStatus,
       readVideoInputImage,
       discoverVideoModels,
@@ -42,6 +43,7 @@ async function main() {
       protocol:
         | 'xai'
         | 'openrouter'
+        | 'openai-video'
         | 'ark'
         | 'venice'
         | 'civitai'
@@ -194,6 +196,21 @@ async function main() {
     }
     const first = 'data:image/png;base64,first'
     const last = 'data:image/png;base64,last'
+    for (const aspectRatio of ['4:5', '5:4']) {
+      const [w, h] = aspectRatio.split(':').map(Number)
+      assert.ok(VIDEO_ENDPOINT_PRESETS.find(p => p.protocol === 'comfyui')?.options.aspectRatios.includes(aspectRatio))
+      assert.ok(!VIDEO_MODEL_CATALOG.find(p => p.protocol === 'xai')?.options.aspectRatios.includes(aspectRatio))
+      assert.deepEqual(comfyVideoDimensions(720, aspectRatio), { width: 192 * w, height: 192 * h })
+      const model = 'minimax-h3-comfy:turbo'
+      assert.ok(VIDEO_MODEL_CATALOG.find(p => p.model === model)?.options.aspectRatios.includes(aspectRatio))
+      const body = buildVideoBody(make('civitai', model), { ...input, aspectRatio, model, resolution: '480p' }, [first, last], 'local')
+      assert.equal(body.steps[0].input.width, 128 * w)
+      assert.equal(body.steps[0].input.height, 128 * h)
+      const custom = buildVideoBody(make('openai-video'), { ...input, aspectRatio }, [], 'local')
+      assert.equal(custom.size, `${180 * w}x${180 * h}`)
+      const venice = videoModelOptions('venice', { model_spec: { constraints: { aspect_ratios: [aspectRatio] } } })
+      assert.deepEqual(venice.aspectRatios, [aspectRatio])
+    }
     const openrouter = buildVideoBody(
       make('openrouter'),
       input,

@@ -525,7 +525,7 @@ export const VIDEO_MODEL_CATALOG: VideoEndpointPreset[] = [
           : model.includes('comfy')
             ? ['480p']
             : ['480p', '720p', '1080p'],
-        aspectRatios: ratios,
+        aspectRatios: model.includes('comfy') ? [...ratios, '4:5', '5:4'] : ratios,
         references: model.includes('comfy') ? refs(9, 0, 0) : refs(),
       }),
       'https://orchestration.civitai.com/openapi/v2-consumers.json',
@@ -568,6 +568,7 @@ export const VIDEO_ENDPOINT_PRESETS: VideoEndpointPreset[] = [
       'workflow',
       videoOptions({
         generationTypes: ['text_to_video'],
+        aspectRatios: ['16:9', '9:16', '4:5', '5:4'],
         maxImages: 0,
         frameModes: undefined,
       }),
