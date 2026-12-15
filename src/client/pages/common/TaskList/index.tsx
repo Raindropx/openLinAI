@@ -11,7 +11,11 @@ import {
   SyncOutlined,
   VerticalAlignTopOutlined,
 } from '@ant-design/icons'
-import { useVirtualizer } from '@tanstack/react-virtual'
+import {
+  defaultRangeExtractor,
+  useVirtualizer,
+  type Range,
+} from '@tanstack/react-virtual'
 import { useLocalStorageState } from 'ahooks'
 import {
   Button,
@@ -48,6 +52,7 @@ import {
   taskFolderNameSchema,
   type TaskFolder,
 } from '../../../../shared/task-folders'
+import { useDragAutoScroll } from '../../../hooks/useDragAutoScroll'
 import {
   resolveImageEndpointId,
   useEnabledImageEndpoints,
@@ -271,7 +276,9 @@ export function TaskList({
     text: string
   } | null>(null)
   const taskCardRefs = useRef(new Map<string, HTMLDivElement>())
+  const listScrollBodyRef = useRef<HTMLDivElement>(null)
   const virtualListRef = useRef<HTMLDivElement>(null)
+  const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null)
   const [virtualScrollElement, setVirtualScrollElement] =
     useState<HTMLElement | null>(null)
   const [listWidth, setListWidth] = useState(0)
@@ -571,8 +578,47 @@ export function TaskList({
       : wideLayout
         ? 2
         : 1
+  const getDragScrollElement = useCallback((): HTMLElement | null => {
+    const body = listScrollBodyRef.current
+    if (!body) return null
+    if (panelMode && window.matchMedia('(min-width: 1024px)').matches) {
+      return body
+    }
+    const scrollRoot = panelMode
+      ? (body.closest<HTMLElement>('.workbench-panel') ?? body)
+      : body
+    return findScrollContainer(scrollRoot)
+  }, [panelMode])
+
+  const { start: startDragAutoScroll, stop: stopDragAutoScroll } =
+    useDragAutoScroll({
+      getScrollElement: getDragScrollElement,
+      onEnd: () => setDraggingTaskId(null),
+    })
+
   const rowCount = Math.ceil(filteredTasks.length / columnCount)
   const rowGap = panelMode ? 8 : managementMode ? (spaciousLayout ? 16 : 8) : 16
+  const draggingRowIndex = useMemo(() => {
+    if (!draggingTaskId) return -1
+    const taskIndex = filteredTasks.findIndex(
+      (task) => task.id === draggingTaskId,
+    )
+    return taskIndex >= 0 ? Math.floor(taskIndex / columnCount) : -1
+  }, [draggingTaskId, filteredTasks, columnCount])
+  const rangeExtractor = useCallback(
+    (range: Range) => {
+      const indexes = defaultRangeExtractor(range)
+      if (
+        draggingRowIndex >= 0 &&
+        draggingRowIndex < range.count &&
+        !indexes.includes(draggingRowIndex)
+      ) {
+        return [...indexes, draggingRowIndex].sort((a, b) => a - b)
+      }
+      return indexes
+    },
+    [draggingRowIndex],
+  )
   const virtualOptions = {
     count: rowCount,
     estimateSize: () => (panelMode ? 168 : isMobile ? 200 : 170),
@@ -581,6 +627,7 @@ export function TaskList({
     useAnimationFrameWithResizeObserver: true,
     getItemKey: (index: number) =>
       filteredTasks[index * columnCount]?.id ?? index,
+    rangeExtractor,
     scrollMargin,
   }
   const taskVirtualizer = useVirtualizer({
@@ -1224,6 +1271,7 @@ export function TaskList({
       </div>
 
       <div
+        ref={listScrollBodyRef}
         className={
           panelMode ? 'min-h-0 flex-1 overflow-y-auto py-3 pr-1' : undefined
         }
@@ -1346,6 +1394,12 @@ export function TaskList({
                                 : [task.id],
                             ),
                           )
+                          setDraggingTaskId(task.id)
+                          startDragAutoScroll()
+                        }}
+                        onDragEnd={() => {
+                          stopDragAutoScroll()
+                          setDraggingTaskId(null)
                         }}
                         aria-current={reviewing ? 'true' : undefined}
                         onClick={() =>
