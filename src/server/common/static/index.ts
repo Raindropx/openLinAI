@@ -5,6 +5,7 @@ import { open } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import path from 'path'
 import { visitBackupImageUrls } from '../../../shared/task-backup'
+import { sortTemplatesByDefaultOrder } from '../../../shared/template-order'
 import { activeGeneratedFiles, withImageLifecycle } from '../image-lifecycle'
 import { publishResource, resourceRevision } from '../resource-events'
 import type { ThumbnailCacheStatus } from '../../../shared/thumbnail-cache'
@@ -574,7 +575,14 @@ export async function getGalleryReferences() {
     })
     return [...urls]
   }
-  const templateUrls = collect(templates)
+  const templateUrls = collect(
+    sortTemplatesByDefaultOrder(templates).map((template) => ({
+      ...template,
+      images: Array.isArray(template.images)
+        ? [...template.images].reverse()
+        : template.images,
+    })),
+  )
   const taskUrls = collect([tasks, studio])
   return { templateUrls, taskUrls, protectedUrls: [...new Set([...templateUrls, ...taskUrls, ...pending, ...[...activeGeneratedFiles.keys()].map((filename) => `${GENERATED_IMAGES_API_PATH}/${filename}`)])] }
 }

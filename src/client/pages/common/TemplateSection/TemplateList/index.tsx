@@ -15,6 +15,7 @@ import {
 } from 'react'
 import type { AppType } from '../../../../../server'
 import type { TaskTemplate } from '../../../../../server/common/template-manager'
+import { compareTemplateDefaultOrder } from '../../../../../shared/template-order'
 import { useLocalSetting } from '../../../../hooks/useLocalSetting'
 import { useTemplates } from '../../../../hooks/useTemplates'
 import { t, useAppLanguage } from '../../../../i18n'
@@ -42,15 +43,6 @@ interface TemplateListProps {
   variant?: 'panel' | 'management'
   activeTemplateId?: string | null
   clickToLoad?: boolean
-}
-
-function compareTemplateOrder(a: TaskTemplate, b: TaskTemplate) {
-  if (a.sortOrder === undefined && b.sortOrder === undefined) {
-    return (b.createdAt || 0) - (a.createdAt || 0)
-  }
-  if (a.sortOrder === undefined) return -1
-  if (b.sortOrder === undefined) return 1
-  return a.sortOrder - b.sortOrder
 }
 
 export const TemplateList = forwardRef<TemplateListRef, TemplateListProps>(
@@ -121,7 +113,7 @@ function TemplateListComponent(
         const shown = localizeSampleTemplate(template, language)
         return shown.title || shown.prompt || ''
       },
-      defaultCompare: compareTemplateOrder,
+      defaultCompare: compareTemplateDefaultOrder,
     })
   }, [imageTemplates, deferredSearchText, sortMode, language])
 

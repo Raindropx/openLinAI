@@ -18,6 +18,7 @@ import { GalleryFooter } from './Footer'
 import type { GalleryImageSelection } from './index'
 import {
   normalizeComparableUrl,
+  orderInputGalleryUrls,
   resolveGalleryReference,
 } from './references'
 
@@ -207,8 +208,12 @@ function GalleryModal({
   }, [availableComparableUrlSet, imagesLoadSucceeded])
 
   const inputImageUrls = useMemo(
-    () => images.filter((img) => img.type === 'input').map((img) => img.url),
-    [images],
+    () =>
+      orderInputGalleryUrls(
+        images.filter((img) => img.type === 'input').map((img) => img.url),
+        refs.data.templateUrls,
+      ),
+    [images, refs.data.templateUrls],
   )
   const generatedImageUrls = useMemo(
     () =>
