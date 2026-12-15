@@ -1,6 +1,7 @@
 import { PictureOutlined, UploadOutlined } from '@ant-design/icons'
 import { Button, message, Modal, Upload } from 'antd'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { changePendingImages } from '../../../../hooks/usePendingImages'
 import { useRecentImages } from '../../../../hooks/useRecentImages'
 import { t, useAppLanguage } from '../../../../i18n'
@@ -19,6 +20,7 @@ import {
   useImageEditUpload,
   type ImageEditTarget,
 } from './ImageEdit/useImageEditUpload'
+import { reorderItems, useImageReorder } from './ImageEdit/useImageReorder'
 
 const ImageEditorModal = lazy(() =>
   import('./ImageEdit/ImageEditorModal').then((m) => ({
@@ -207,10 +209,29 @@ export function ImageUpload({
   }, [])
 
   const handleRemove = (indexToRemove: number) => {
-    const newUrls = value.filter((_, i) => i !== indexToRemove)
+    const newUrls = latestValueRef.current.filter((_, i) => i !== indexToRemove)
     latestValueRef.current = newUrls
     onChange?.(newUrls)
   }
+
+  const handleReorder = (fromIndex: number, toIndex: number) => {
+    const newUrls = reorderItems(latestValueRef.current, fromIndex, toIndex)
+    latestValueRef.current = newUrls
+    onChange?.(newUrls)
+  }
+
+  const {
+    listRef,
+    activeDrag,
+    displayEntries,
+    setSlotRef,
+    handleItemPointerDown,
+    handleItemContextMenu,
+  } = useImageReorder({
+    urls: value,
+    disabled: replacing || Boolean(editTarget) || Boolean(replaceTarget),
+    onReorder: handleReorder,
+  })
 
   return (
     <div>
@@ -289,12 +310,21 @@ export function ImageUpload({
         </Button>
       </div>
       {value.length > 0 && (
-        <div className="mt-4 flex gap-2 overflow-x-auto pb-2">
-          {value.map((url, index) => (
+        <div ref={listRef} className="mt-4 flex gap-2 overflow-x-auto pb-2">
+          {displayEntries.map((entry, displayIndex) => (
             <ImageUploadItem
-              key={`${url}-${index}`}
-              url={url}
-              index={index}
+              key={`${entry.url}-${entry.originalIndex}`}
+              url={entry.url}
+              index={entry.originalIndex}
+              displayIndex={displayIndex}
+              sortable={value.length > 1}
+              isPlaceholder={activeDrag?.fromIndex === entry.originalIndex}
+              isDraggingAny={Boolean(activeDrag)}
+              slotRef={(node) => setSlotRef(displayIndex, node)}
+              onPointerDown={(event) =>
+                handleItemPointerDown(entry.originalIndex, event)
+              }
+              onContextMenu={handleItemContextMenu}
               onRemove={handleRemove}
               onEdit={openEditor}
               onReplace={(target) => {
@@ -304,6 +334,31 @@ export function ImageUpload({
           ))}
         </div>
       )}
+      {activeDrag &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            aria-hidden="true"
+            className="pointer-events-none fixed top-0 left-0 z-[2000] overflow-hidden rounded-lg border-2 border-[var(--app-accent)] bg-[#20252d] shadow-2xl select-none"
+            style={{
+              width: activeDrag.width,
+              height: activeDrag.height,
+              transform: `translate3d(${activeDrag.clientX - activeDrag.grabOffsetX}px, ${activeDrag.clientY - activeDrag.grabOffsetY}px, 0) scale(1.05)`,
+              willChange: 'transform',
+            }}
+          >
+            <img
+              src={activeDrag.url}
+              alt=""
+              draggable={false}
+              className="h-full w-full object-cover select-none"
+            />
+            <span className="absolute top-0 left-0 rounded-br bg-[var(--app-accent)] px-1.5 text-[10px] leading-4 font-semibold text-[#101216]">
+              {activeDrag.toIndex + 1}
+            </span>
+          </div>,
+          document.body,
+        )}
       <Modal
         title={t('替换图片')}
         open={!!replaceTarget}

@@ -1262,6 +1262,7 @@
   "取消裁剪": "Cancel crop",
   "应用裁剪": "Apply crop",
   "删除图片": "Delete image",
+  "按住拖动可调整顺序": "Hold and drag to reorder",
   "图片加载失败": "Image loading failed",
   "图片编辑失败": "Image editing failed",
   "图片列表已变化，请重新编辑": "The image list has changed. Edit the image again.",
