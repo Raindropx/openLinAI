@@ -2,6 +2,7 @@ import fs from 'fs-extra'
 import { openAsBlob } from 'node:fs'
 import path from 'path'
 import { fourFiveDimensions, gptFourFiveSize, isFourFiveRatio } from '../../../shared/image-ratios'
+import { resolveImageResolution, type ResolvedImageResolution } from '../../../shared/image-resolutions'
 import {
   gptImageRequestParams,
   validateGptImageOptions,
@@ -89,23 +90,48 @@ export function laoZhangImageSize(aspectRatio: string, size: GptImageSize) {
   return `${width}x${height}`
 }
 
+const LAOZHANG_SEEDREAM_SIZES: Record<string, readonly string[]> = {
+  'seedream-5-0-flash-260915': ['1k', '2k'],
+  'seedream-5-0-pro-260628': ['1k', '2k'],
+  'seedream-5-0-260128': ['2k'],
+  'seedream-4-5-251128': ['2k', '4k'],
+  'seedream-4-0-250828': ['1k', '2k', '4k'],
+}
+
+export function resolveLaoZhangImageSize(
+  model: string,
+  size: GptImageSize,
+  outputFormat?: string,
+): ResolvedImageResolution | undefined {
+  const id = normalizeLaoZhangModel(model)
+  const family = getLaoZhangImageFamily(id)
+  if (family === 'seedream') {
+    return resolveImageResolution(size, LAOZHANG_SEEDREAM_SIZES[id])
+  }
+  if (family === 'grok') {
+    return resolveImageResolution(size, ['1k', '2k'])
+  }
+  if (family === 'gemini') {
+    if (outputFormat === 'svg') return undefined
+    const standard = id === 'gemini-2.5-flash-image'
+    const lite = id === 'gemini-3.1-flash-lite-image'
+    return resolveImageResolution(size, standard || lite ? ['1k'] : ['1k', '2k', '4k'])
+  }
+  return undefined
+}
+
 export function laoZhangSeedreamSize(
   model: string,
   aspectRatio: string,
   size: GptImageSize,
 ) {
-  const sizes: Record<string, GptImageSize[]> = {
-    'seedream-5-0-flash-260915': ['1k', '2k'],
-    'seedream-5-0-pro-260628': ['1k', '2k'],
-    'seedream-5-0-260128': ['2k'],
-    'seedream-4-5-251128': ['2k', '4k'],
-    'seedream-4-0-250828': ['1k', '2k', '4k'],
-  }
-  if (!sizes[model]?.includes(size))
+  const resolved = resolveImageResolution(size, LAOZHANG_SEEDREAM_SIZES[model])
+  if (!resolved)
     throw new Error(
       `Seedream 模型 ${model} 不支持 ${size.toUpperCase()}，请调整分辨率`,
     )
-  if (aspectRatio === 'auto') return size.toUpperCase()
+  const effectiveSize = resolved.normalized
+  if (aspectRatio === 'auto') return resolved.label
   const [w, h] = aspectRatio.split(':').map(Number)
   const ratio = w / h
   if (
@@ -115,7 +141,14 @@ export function laoZhangSeedreamSize(
     ratio > 16
   )
     throw new Error('Seedream 的宽高比必须在 1:16 到 16:1 之间')
-  const edge = size === '1k' ? 1024 : size === '2k' ? 2048 : 4096
+  const edge =
+    effectiveSize === '1k'
+      ? 1024
+      : effectiveSize === '2k'
+        ? 2048
+        : effectiveSize === '3k'
+          ? 3072
+          : 4096
   if (isFourFiveRatio(aspectRatio)) {
     const { width, height } = fourFiveDimensions(aspectRatio, edge * Math.sqrt(5 / 4), 16)
     return `${width}x${height}`
@@ -153,7 +186,13 @@ export async function buildLaoZhangImageRequest(
     const nanoBanana3 = model === LAOZHANG_NANO_BANANA_3
     const standard = model === 'gemini-2.5-flash-image'
     const lite = model === 'gemini-3.1-flash-lite-image'
-    if ((standard || lite) && options.size !== '1k')
+    const resolvedSize = resolveLaoZhangImageSize(
+      model,
+      options.size,
+      options.gptImageOptions?.outputFormat,
+    )
+    const effectiveSize = (resolvedSize?.normalized ?? options.size) as GptImageSize
+    if ((standard || lite) && effectiveSize !== '1k')
       throw new Error(
         '该 Nano Banana 模型只支持 1K，请选择 Nano Banana 2 或 Pro 生成 2K/4K',
       )
@@ -186,7 +225,7 @@ export async function buildLaoZhangImageRequest(
     if (ratio !== 'auto' && !supportedRatios.includes(ratio))
       throw new Error(`该 Nano Banana 模型不支持比例 ${ratio}`)
     const nativeConfig = nanoBanana3
-      ? nanoBananaNativeConfig('laozhang', options.size, options.gptImageOptions)
+      ? nanoBananaNativeConfig('laozhang', effectiveSize, options.gptImageOptions)
       : undefined
     const prompt = nanoBanana3
       ? nanoBananaPrompt(options.prompt, options.gptImageOptions)
@@ -209,7 +248,7 @@ export async function buildLaoZhangImageRequest(
           imageConfig: {
             ...(ratio !== 'auto' && options.gptImageOptions?.outputFormat !== 'layers'
               ? { aspectRatio: ratio } : {}),
-            ...(!standard ? { imageSize: options.size.toUpperCase() } : {}),
+            ...(!standard ? { imageSize: effectiveSize.toUpperCase() } : {}),
             ...nativeConfig?.imageConfig,
           },
         },
@@ -232,7 +271,9 @@ export async function buildLaoZhangImageRequest(
     })
   }
   if (family === 'grok') {
-    if (options.size === '4k') throw new Error('Grok 2.0 仅支持 1K、2K')
+    const resolvedSize = resolveLaoZhangImageSize(model, options.size)
+    const effectiveSize = (resolvedSize?.normalized ?? options.size) as GptImageSize
+    if (effectiveSize === '4k') throw new Error('Grok 2.0 仅支持 1K、2K')
     if (options.imagePaths.length > 3)
       throw new Error('Grok 2.0 最多使用 3 张参考图')
     const ratios = [
@@ -269,7 +310,7 @@ export async function buildLaoZhangImageRequest(
       return json(`${root}/v1/images/generations`, {
         ...body,
         n: 1,
-        resolution: options.size,
+        resolution: effectiveSize,
         quality,
       })
     const form = new FormData()

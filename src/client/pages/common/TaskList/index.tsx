@@ -49,6 +49,10 @@ import type { AppType } from '../../../../server'
 import type { Task } from '../../../../server/common/task-manager'
 import { taskListActions, type TaskListActions } from '../../../../shared/task-list'
 import {
+  extractResolutionFallback,
+  type ResolutionFallback,
+} from '../../../../shared/image-resolutions'
+import {
   taskFolderNameSchema,
   type TaskFolder,
 } from '../../../../shared/task-folders'
@@ -375,6 +379,35 @@ export function TaskList({
       message.warning(t('无可用端点，请到设置中添加或启用'))
       return
     }
+    const retrySize = (task.size as any) || '2k'
+    let resolutionFallback: ResolutionFallback | undefined
+    if (retrySize === '4k') {
+      try {
+        const checkRes = await client.api.gptImage['resolve-size'].$post({
+          json: {
+            endpointId,
+            size: '4k',
+            hasImages: (task.rawTemplate.images?.length ?? 0) > 0,
+            outputFormat: task.rawTemplate.gptImageOptions?.outputFormat,
+          },
+        })
+        const checkData = await checkRes.json()
+        if (checkData.success) {
+          resolutionFallback = extractResolutionFallback(checkData)
+          if (resolutionFallback) {
+            message.warning(
+              t('当前端点不支持 {0}，已自动回退到支持的最大分辨率 {1}', [
+                resolutionFallback.requested,
+                resolutionFallback.resolved,
+              ]),
+              5,
+            )
+          }
+        }
+      } catch {
+        // Fallback will still be applied server-side during generation.
+      }
+    }
     const res = await client.api.gptImage.trial.$post({
       json: {
         prompt: task.rawTemplate.prompt,
@@ -386,7 +419,7 @@ export function TaskList({
         gptImageOptions: task.rawTemplate.gptImageOptions,
         n: task.rawTemplate.n,
         endpointId,
-        size: (task.size as any) || '2k',
+        size: retrySize,
         quality: (task.quality as any) || 'medium',
         language,
         originalPrompt: task.originalPrompt,
@@ -399,7 +432,18 @@ export function TaskList({
       message.error(t(result.error || '') || t('生成失败'))
       return
     }
-    message.success(t('已创建重试任务'))
+    const responseFallback = extractResolutionFallback(result)
+    if (!resolutionFallback && responseFallback) {
+      message.warning(
+        t('当前端点不支持 {0}，已自动回退到支持的最大分辨率 {1}', [
+          responseFallback.requested,
+          responseFallback.resolved,
+        ]),
+        5,
+      )
+    } else if (!resolutionFallback) {
+      message.success(t('已创建重试任务'))
+    }
   }
 
   const handleRetryInPlace = async (task: Task) => {
@@ -413,6 +457,16 @@ export function TaskList({
           })
       const result = await response.json()
       if (!result.success) throw new Error(result.error || '生成失败')
+      const responseFallback = extractResolutionFallback(result)
+      if (responseFallback) {
+        message.warning(
+          t('当前端点不支持 {0}，已自动回退到支持的最大分辨率 {1}', [
+            responseFallback.requested,
+            responseFallback.resolved,
+          ]),
+          5,
+        )
+      }
     } finally {
       refreshCatalog()
     }

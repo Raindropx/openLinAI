@@ -10,6 +10,7 @@ import {
   type GeminiSafetySettings,
 } from '../../../shared/gemini'
 import { validateGptImageOptions, type GptImageOptions } from '../../../shared/gpt-image-options'
+import { resolveImageResolution } from '../../../shared/image-resolutions'
 import { fetchWithTimeout } from '../utils/fetch'
 import type { GptImageSize } from './enum'
 import { decodeImageBase64, getImageMimeType } from './image-files'
@@ -94,15 +95,20 @@ export async function buildGeminiImageRequest(options: GeminiImageRequestOptions
   )
   if (outputError) throw new GeminiApiError(outputError, 400)
   const nanoBanana3 = model === GEMINI_NANO_BANANA_3
-  const nativeConfig = nanoBanana3 ? nanoBananaNativeConfig('gemini', options.size, output) : undefined
+  const capabilities = geminiImageCapabilities(model)
+  const resolvedSize =
+    output?.outputFormat === 'svg'
+      ? undefined
+      : resolveImageResolution(options.size, capabilities.sizes)
+  const effectiveSize = resolvedSize?.normalized ?? options.size
+  const nativeConfig = nanoBanana3 ? nanoBananaNativeConfig('gemini', effectiveSize, output) : undefined
   const apiBase = geminiApiBaseURL(options.baseURL)
   if (
     (output?.outputFormat === 'layers' || output?.outputFormat === 'svg' || output?.transparentBackground) &&
     apiBase.endsWith('/v1')
   )
     throw new GeminiApiError('Nano Banana 3 分层与透明背景需要 Gemini v1beta', 400)
-  const capabilities = geminiImageCapabilities(model)
-  if (!capabilities.sizes.includes(options.size))
+  if (!capabilities.sizes.includes(effectiveSize))
     throw new GeminiApiError(`Gemini 模型 ${model} 仅支持 1K 分辨率`, 400)
   if (options.aspectRatio !== 'auto' && !capabilities.ratios.includes(options.aspectRatio))
     throw new GeminiApiError(`Gemini 模型 ${model} 不支持比例 ${options.aspectRatio}`, 400)
@@ -132,7 +138,7 @@ export async function buildGeminiImageRequest(options: GeminiImageRequestOptions
       ...nativeConfig,
       imageConfig: {
         ...(options.aspectRatio === 'auto' || output?.outputFormat === 'layers' ? {} : { aspectRatio: options.aspectRatio }),
-        ...(capabilities.sendImageSize ? { imageSize: options.size.toUpperCase() } : {}),
+        ...(capabilities.sendImageSize ? { imageSize: effectiveSize.toUpperCase() } : {}),
         ...nativeConfig?.imageConfig,
       },
     },
@@ -145,6 +151,7 @@ export async function buildGeminiImageRequest(options: GeminiImageRequestOptions
     url: `${apiBase}/models/${encodeURIComponent(model)}:generateContent`,
     serializedBody,
     output,
+    resolvedSize,
   }
 }
 

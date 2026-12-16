@@ -931,7 +931,7 @@ export const GPTImageSetting = forwardRef<GPTImageSettingRef>((_props, ref) => {
                   )}
                 </div>
                 <Form.Item label={t('SpicyAPI 分辨率覆盖')}>
-                  <Select<'1k' | '1.5k' | '2k' | ''>
+                  <Select<'1k' | '1.5k' | '2k' | '3k' | ''>
                     value={activeEndpoint.spicyResolution || ''}
                     onChange={(value) =>
                       updateActiveEndpoint({
@@ -940,7 +940,7 @@ export const GPTImageSetting = forwardRef<GPTImageSettingRef>((_props, ref) => {
                     }
                     options={[
                       { value: '', label: t('沿用任务分辨率') },
-                      ...['1k', '1.5k', '2k'].map((value) => ({
+                      ...['1k', '1.5k', '2k', '3k'].map((value) => ({
                         value,
                         label: value.toUpperCase(),
                       })),

@@ -1,4 +1,6 @@
+import crypto from 'crypto'
 import { isAPIMartModerationModel } from '../../../shared/gpt-image'
+import { resolveImageResolution, type ResolvedImageResolution } from '../../../shared/image-resolutions'
 import { generationFetch, checkGenerationCancelled } from '../../common/image-lifecycle'
 import type { GptImageModeration, GptImageQuality, GptImageSize } from './enum'
 
@@ -86,8 +88,94 @@ const NANO2_RATIOS = [
   '8:1',
 ]
 
+const MAX_CATALOG_CACHE_ENTRIES = 32
+const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000
+const catalogCache = new Map<string, { expiresAt: number; models: Map<string, JsonObject> }>()
+
+export async function getAPIMartModelProperties(options: {
+  apiKey: string
+  baseURL: string
+  model: string
+}): Promise<JsonObject> {
+  const { model } = options
+  if (/^gpt-image-2(?:-ext|-official)?$/i.test(model)) {
+    return {
+      size: { enum: GPT2_RATIOS },
+      resolution: { enum: ['1k', '2k', '4k'] },
+      image_urls: { maxItems: 15 },
+    }
+  }
+  if (
+    /^(gemini-3\.1-flash-image-preview(?:-official)?|nano-banana-2(?:-ext)?)$/i.test(
+      model,
+    )
+  ) {
+    return {
+      size: { enum: NANO2_RATIOS },
+      resolution: { enum: ['1K', '2K', '4K'] },
+      image_urls: { maxItems: 14 },
+    }
+  }
+  const baseURL = options.baseURL.replace(/\/+$/, '')
+  const cacheKey = `${baseURL}:${crypto.createHash('sha256').update(options.apiKey).digest('hex')}`
+  const cached = catalogCache.get(cacheKey)
+  let record = cached && cached.expiresAt > Date.now() ? cached.models.get(model) : undefined
+  if (!record) {
+    const catalog = await requestJson(
+      `${baseURL}/models?expand=parameters&category=image`,
+      options.apiKey,
+    )
+    const models = new Map<string, JsonObject>()
+    for (const item of Array.isArray(catalog.data) ? catalog.data : []) {
+      if (typeof item?.id === 'string') models.set(item.id, item)
+    }
+    if (catalogCache.size >= MAX_CATALOG_CACHE_ENTRIES && !catalogCache.has(cacheKey)) {
+      const now = Date.now()
+      for (const [key, entry] of catalogCache) {
+        if (entry.expiresAt <= now) catalogCache.delete(key)
+      }
+      if (catalogCache.size >= MAX_CATALOG_CACHE_ENTRIES) {
+        const oldest = catalogCache.keys().next().value
+        if (oldest !== undefined) catalogCache.delete(oldest)
+      }
+    }
+    catalogCache.set(cacheKey, {
+      expiresAt: Date.now() + CATALOG_CACHE_TTL_MS,
+      models,
+    })
+    record = models.get(model)
+  }
+  const contract = record?.parameters
+  if (
+    contract?.operation !== 'image_generation' ||
+    contract.method !== 'POST' ||
+    contract.endpoint !== '/v1/images/generations'
+  ) {
+    throw new Error(`APImart 模型 ${model} 未声明兼容的图片生成接口`)
+  }
+  const properties = contract.input_schema?.properties
+  if (!properties?.prompt || !properties?.size) {
+    throw new Error(
+      `APImart 未提供模型 ${model} 的图片参数定义，请使用 GPT Image 2 或 Nano Banana 2 预设`,
+    )
+  }
+  return properties
+}
+
+export function resolveAPIMartResolution(
+  properties: JsonObject,
+  size: GptImageSize,
+): ResolvedImageResolution | undefined {
+  const values = properties?.resolution?.enum
+  if (!Array.isArray(values)) return undefined
+  return resolveImageResolution(
+    size,
+    values.filter((value: unknown): value is string => typeof value === 'string'),
+  )
+}
+
 /** Explicit contracts for the two presets; other models use the provider schema. */
-export async function buildAPIMartImageBody(options: {
+export async function prepareAPIMartImageBody(options: {
   apiKey: string
   baseURL: string
   model: string
@@ -97,48 +185,9 @@ export async function buildAPIMartImageBody(options: {
   quality: GptImageQuality
   moderation?: GptImageModeration
   images: string[]
-}) {
+}): Promise<{ body: JsonObject; resolvedResolution?: ResolvedImageResolution }> {
   const { model, aspectRatio, size, images } = options
-  let properties: JsonObject
-  if (/^gpt-image-2(?:-ext|-official)?$/i.test(model)) {
-    properties = {
-      size: { enum: GPT2_RATIOS },
-      resolution: { enum: ['1k', '2k', '4k'] },
-      image_urls: { maxItems: 15 },
-    }
-  } else if (
-    /^(gemini-3\.1-flash-image-preview(?:-official)?|nano-banana-2(?:-ext)?)$/i.test(
-      model,
-    )
-  ) {
-    properties = {
-      size: { enum: NANO2_RATIOS },
-      resolution: { enum: ['1K', '2K', '4K'] },
-      image_urls: { maxItems: 14 },
-    }
-  } else {
-    const catalog = await requestJson(
-      `${options.baseURL.replace(/\/+$/, '')}/models?expand=parameters&category=image`,
-      options.apiKey,
-    )
-    const record = Array.isArray(catalog.data)
-      ? catalog.data.find((item: JsonObject) => item.id === model)
-      : undefined
-    const contract = record?.parameters
-    if (
-      contract?.operation !== 'image_generation' ||
-      contract.method !== 'POST' ||
-      contract.endpoint !== '/v1/images/generations'
-    ) {
-      throw new Error(`APImart 模型 ${model} 未声明兼容的图片生成接口`)
-    }
-    properties = contract.input_schema?.properties
-    if (!properties?.prompt || !properties?.size) {
-      throw new Error(
-        `APImart 未提供模型 ${model} 的图片参数定义，请使用 GPT Image 2 或 Nano Banana 2 预设`,
-      )
-    }
-  }
+  const properties = await getAPIMartModelProperties(options)
   if (
     Array.isArray(properties.size?.enum) &&
     !properties.size.enum.includes(aspectRatio)
@@ -167,13 +216,12 @@ export async function buildAPIMartImageBody(options: {
     n: 1,
     ...(images.length ? { image_urls: images } : {}),
   }
+  let resolvedResolution: ResolvedImageResolution | undefined
   if (properties.resolution) {
     const values = properties.resolution.enum
+    resolvedResolution = resolveAPIMartResolution(properties, size)
     const resolution = Array.isArray(values)
-      ? values.find(
-          (value: unknown) =>
-            typeof value === 'string' && value.toLowerCase() === size,
-        )
+      ? resolvedResolution?.value
       : size
     if (!resolution)
       throw new Error(`APImart 模型 ${model} 不支持 ${size} 分辨率`)
@@ -198,7 +246,13 @@ export async function buildAPIMartImageBody(options: {
       throw new Error(`APImart 模型 ${model} 不支持 moderation=${moderation}`)
     body.moderation = moderation
   }
-  return body
+  return { body, resolvedResolution }
+}
+
+export async function buildAPIMartImageBody(
+  options: Parameters<typeof prepareAPIMartImageBody>[0],
+) {
+  return (await prepareAPIMartImageBody(options)).body
 }
 
 /** Submission is never retried. Only read-only polling retries transient failures. */

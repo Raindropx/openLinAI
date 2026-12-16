@@ -5,7 +5,7 @@ import {
 } from '@ant-design/icons'
 import { Button, Checkbox, Form, Input, InputNumber, Select } from 'antd'
 import classnames from 'classnames'
-import React, { lazy, Suspense, useEffect, useState } from 'react'
+import React, { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { closestImageRatio, imageRatioError, imageRatioOptions } from '../../../../../shared/image-ratios'
 import {
   resolveImageEndpointId,
@@ -13,9 +13,10 @@ import {
 } from '../../../../hooks/useEnabledImageEndpoints'
 import { useLocalSetting } from '../../../../hooks/useLocalSetting'
 import { t, useAppLanguage } from '../../../../i18n'
+import { handleImagePasteEvent } from '../../../../utils/clipboardImage'
 import { GPTImageQuota } from '../../Header/GPTImageQuota'
 import { FolderFormItem } from './FolderSelectInput'
-import { ImageUpload } from './ImageUpload'
+import { ImageUpload, type ImageUploadRef } from './ImageUpload'
 import { GptImageOutputOptions } from './GptImageOutputOptions'
 
 const StyleExtractModal = lazy(() =>
@@ -197,11 +198,13 @@ function PromptFormItem({
   className,
   label = t('提示词'),
   optimizeButton,
+  onPasteImages,
   form,
 }: {
   className?: string
   label?: React.ReactNode
   optimizeButton?: React.ReactNode
+  onPasteImages?: (files: File[]) => void
   form: any
 }) {
   useAppLanguage()
@@ -266,8 +269,15 @@ function PromptFormItem({
       >
         <Input.TextArea
           autoSize={{ minRows: 5, maxRows: 10 }}
-          placeholder={t('请输入生成内容的提示词...')}
+          placeholder={t('请输入生成内容的提示词，可直接粘贴图片作为参考图...')}
           style={{ resize: 'none' }}
+          onPaste={
+            onPasteImages
+              ? (event) => {
+                  handleImagePasteEvent(event, onPasteImages)
+                }
+              : undefined
+          }
         />
       </Form.Item>
       {stylePresetLoaded && (
@@ -319,6 +329,7 @@ export function TemplateFormFields({
 
   const { gptImageSettings } = useLocalSetting()
   const endpoints = useEnabledImageEndpoints()
+  const imageUploadRef = useRef<ImageUploadRef>(null)
   const endpointId = Form.useWatch('endpointId', form)
   const selectedEndpoint = endpoints.find(
     (endpoint) => endpoint.id === endpointId,
@@ -349,6 +360,7 @@ export function TemplateFormFields({
       <div className="flex min-w-0 flex-col gap-3">
         <Form.Item label={t('上传图片')} className="min-w-0 flex-1">
           <ImageUpload
+            ref={imageUploadRef}
             value={imageUrls}
             onChange={setImageUrls}
             onUploadingChange={(isUploading) =>
@@ -372,7 +384,11 @@ export function TemplateFormFields({
       </div>
 
       <GptImageOutputOptions imageCount={imageUrls.length} />
-      <PromptFormItem form={form} optimizeButton={optimizeButton} />
+      <PromptFormItem
+        form={form}
+        optimizeButton={optimizeButton}
+        onPasteImages={(files) => imageUploadRef.current?.uploadFiles(files)}
+      />
     </>
   )
 }

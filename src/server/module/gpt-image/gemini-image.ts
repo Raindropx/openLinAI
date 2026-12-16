@@ -95,7 +95,20 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
   const requestIds: string[] = []
   const failures: string[] = []
   let failureStatus = 500
-  await taskManager.updateTask(task.id, { status: 'running', providerQuality: 'auto' })
+  const resolutionFallback = request.resolvedSize?.fallbackInfo
+  const effectiveSize = request.resolvedSize?.fallback
+    ? request.resolvedSize.normalized
+    : size
+  if (request.resolvedSize?.fallback) {
+    logger.info(
+      `Gemini model ${model} does not support resolution ${size.toUpperCase()}; using ${request.resolvedSize.label}`,
+    )
+  }
+  await taskManager.updateTask(task.id, {
+    status: 'running',
+    providerQuality: 'auto',
+    ...(request.resolvedSize?.fallback ? { providerSize: effectiveSize } : {}),
+  })
   const metadata = writeMetadata ? {
     title: template.title,
     prompt,
@@ -103,7 +116,7 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
     model,
     engine: 'gemini-images',
     endpointName,
-    requestedSize: size,
+    requestedSize: effectiveSize,
     aspectRatio: template.aspectRatio || '1:1',
     quality: 'auto',
     referenceImageCount: template.images.length,
@@ -142,7 +155,13 @@ async function runHandleGeminiImageGeneration(options: GptImageEndpoint & {
     })
     return {
       status: 200,
-      data: { success: true as const, outputUrls, taskId: task.id, usage },
+      data: {
+        success: true as const,
+        outputUrls,
+        taskId: task.id,
+        usage,
+        ...(resolutionFallback ? { resolutionFallback } : {}),
+      },
     }
   } catch (error) {
     const message = `[Gemini API] ${error instanceof Error ? error.message : String(error)}`

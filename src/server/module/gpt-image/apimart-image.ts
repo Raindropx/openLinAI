@@ -6,7 +6,7 @@ import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
 import { taskManager, type Task } from '../../common/task-manager'
 import type { TaskTemplate } from '../../common/template-manager'
 import { logger } from '../utils/logger'
-import { buildAPIMartImageBody, generateAPIMartImage } from './apimart-api'
+import { generateAPIMartImage, prepareAPIMartImageBody } from './apimart-api'
 import type { GptImageModeration, GptImageQuality, GptImageSize } from './enum'
 import { persistImages, readImageAsDataUrl } from './image-files'
 import { buildPromptWithAspectRatio } from './index'
@@ -68,13 +68,21 @@ async function runHandleAPIMartImageGeneration(options: {
       }),
     )
     const prompt = buildPromptWithAspectRatio(template)
-    const body = await buildAPIMartImageBody({
+    const { body, resolvedResolution } = await prepareAPIMartImageBody({
       ...options,
       model,
       prompt,
       aspectRatio: template.aspectRatio || '1:1',
       images,
     })
+    const resolutionFallback = resolvedResolution?.fallbackInfo
+    const effectiveSize = resolvedResolution?.fallback ? resolvedResolution.normalized : size
+    if (resolvedResolution?.fallback) {
+      logger.info(
+        `APImart model ${model} does not support resolution ${size.toUpperCase()}; using ${resolvedResolution.label}`,
+      )
+      await taskManager.updateTask(task.id, { providerSize: effectiveSize })
+    }
     const metadata = writeMetadata
       ? {
           prompt,
@@ -83,7 +91,7 @@ async function runHandleAPIMartImageGeneration(options: {
           engine: 'apimart-images',
           title: template.title,
           endpointName,
-          requestedSize: size,
+          requestedSize: effectiveSize,
           aspectRatio: template.aspectRatio || '1:1',
           quality,
           referenceImageCount: images.length,
@@ -159,7 +167,12 @@ async function runHandleAPIMartImageGeneration(options: {
       logger.warn(`APImart 部分生成失败：${failures.join('; ')}`)
     return {
       status: 200,
-      data: { success: true as const, outputUrls, taskId: task.id },
+      data: {
+        success: true as const,
+        outputUrls,
+        taskId: task.id,
+        ...(resolutionFallback ? { resolutionFallback } : {}),
+      },
     }
   } catch (error) {
     const message = `[APImart] ${error instanceof Error ? error.message : String(error)}`

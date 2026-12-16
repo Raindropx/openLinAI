@@ -137,7 +137,7 @@ export function summarizeTask(task: Task): Task {
     mediaType: task.mediaType, video: task.video,
     status: task.status, createdAt: task.createdAt,
     outputUrl: task.outputUrl, outputUrls: task.outputUrls,
-    size: task.size, quality: task.quality, endpointName: task.endpointName,
+    size: task.size, providerSize: task.providerSize, quality: task.quality, endpointName: task.endpointName,
     error: task.error, duration: task.duration, providerQuality: task.providerQuality,
     imageBilling: task.imageBilling, gptTokenUsage: task.gptTokenUsage, usage: task.usage,
     studioProvenance: task.studioProvenance ? {

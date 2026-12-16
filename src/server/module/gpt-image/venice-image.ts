@@ -2,6 +2,13 @@ import { withImageGeneration } from '../../common/image-lifecycle'
 import fs from 'fs-extra'
 import path from 'path'
 import { fourFiveDimensions, isFourFiveRatio } from '../../../shared/image-ratios'
+import {
+  formatResolutionLabel,
+  normalizeResolutionValue,
+  parseResolutionScore,
+  resolveImageResolution,
+  type ResolvedImageResolution,
+} from '../../../shared/image-resolutions'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
 import { taskManager, type Task } from '../../common/task-manager'
@@ -77,17 +84,24 @@ function chooseAspectRatio(
 function chooseResolution(
   requested: GptImageSize,
   supported: string[] | undefined,
-) {
+): ResolvedImageResolution | undefined {
   if (!supported?.length) return undefined
-  const normalized = requested.toUpperCase()
-  if (supported.includes(normalized)) return normalized
+  const resolved = resolveImageResolution(requested, supported)
+  if (resolved) return resolved
 
-  const requestedValue = Number.parseInt(normalized, 10)
-  return [...supported].sort(
+  const requestedScore = parseResolutionScore(requested) ?? Number.parseFloat(requested)
+  const closest = [...supported].sort(
     (left, right) =>
-      Math.abs(Number.parseInt(left, 10) - requestedValue) -
-      Math.abs(Number.parseInt(right, 10) - requestedValue),
+      Math.abs((parseResolutionScore(left) ?? Number.parseFloat(left) * 1024) - requestedScore) -
+      Math.abs((parseResolutionScore(right) ?? Number.parseFloat(right) * 1024) - requestedScore),
   )[0]
+  if (!closest) return undefined
+  return {
+    value: closest,
+    label: formatResolutionLabel(closest),
+    normalized: normalizeResolutionValue(closest),
+    fallback: false,
+  }
 }
 
 function calculateWidthHeight(
@@ -123,7 +137,8 @@ function buildModelParameters(options: {
     aspectRatio,
     constraints?.aspectRatios,
   )
-  const resolution = chooseResolution(size, constraints?.resolutions)
+  const resolvedResolution = chooseResolution(size, constraints?.resolutions)
+  const resolution = resolvedResolution?.value
   const mappedQuality = constraints?.qualities?.includes(quality)
     ? quality
     : undefined
@@ -155,10 +170,13 @@ function buildModelParameters(options: {
     : undefined
 
   return {
-    ...(mappedAspectRatio ? { aspect_ratio: mappedAspectRatio } : {}),
-    ...(resolution ? { resolution } : {}),
-    ...(options.allowQuality && mappedQuality ? { quality: mappedQuality } : {}),
-    ...widthHeight,
+    parameters: {
+      ...(mappedAspectRatio ? { aspect_ratio: mappedAspectRatio } : {}),
+      ...(resolution ? { resolution } : {}),
+      ...(options.allowQuality && mappedQuality ? { quality: mappedQuality } : {}),
+      ...widthHeight,
+    },
+    resolvedResolution,
   }
 }
 
@@ -383,7 +401,7 @@ async function runHandleVeniceImageGeneration(options: {
       )
     }
 
-    const parameters = buildModelParameters({
+    const { parameters, resolvedResolution } = buildModelParameters({
       constraints,
       aspectRatio: template.aspectRatio || '1:1',
       size,
@@ -391,6 +409,13 @@ async function runHandleVeniceImageGeneration(options: {
       allowWidthHeight: !hasReferences,
       allowQuality: !hasReferences || referenceImages.length > 1,
     })
+    const resolutionFallback = resolvedResolution?.fallbackInfo
+    const effectiveSize = resolvedResolution?.fallback
+      ? resolvedResolution.normalized
+      : size
+    if (resolvedResolution?.fallback) {
+      await taskManager.updateTask(task.id, { providerSize: effectiveSize })
+    }
     const requestedCount = Math.max(1, template.n || 1)
     const buffers: Buffer[] = []
     const failures: string[] = []
@@ -443,7 +468,7 @@ async function runHandleVeniceImageGeneration(options: {
             engine: 'venice-images',
             title: template.title,
             endpointName,
-            requestedSize: size,
+            requestedSize: effectiveSize,
             aspectRatio: template.aspectRatio || '1:1',
             quality,
             referenceImageCount: referenceImages.length,
@@ -488,7 +513,12 @@ async function runHandleVeniceImageGeneration(options: {
     logger.info(`Venice image task finished: ${activeModel}`)
     return {
       status: 200,
-      data: { success: true as const, outputUrls, taskId: task.id },
+      data: {
+        success: true as const,
+        outputUrls,
+        taskId: task.id,
+        ...(resolutionFallback ? { resolutionFallback } : {}),
+      },
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)

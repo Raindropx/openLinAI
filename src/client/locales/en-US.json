@@ -1404,6 +1404,8 @@
   "清空": "Clear",
   "请填写提示词": "Enter a prompt",
   "请输入生成内容的提示词...": "Enter a prompt describing what to generate...",
+  "请输入生成内容的提示词，可直接粘贴图片作为参考图...": "Enter a prompt (you can paste images directly as reference images)...",
+  "粘贴图片": "Pasted image",
   "已重命名 {0} 个模板": "Renamed {0} templates",
   "重命名失败": "Rename failed",
   "[网络] {0}": "[Network] {0}",
@@ -2009,5 +2011,6 @@
   "总帧数偏移": "Frame count offset",
   "总帧数 = 四舍五入（时长 × 帧率）+ 偏移；按工作流要求选择。": "Frame count = round(duration × frame rate) + offset. Choose according to the workflow requirements.",
   "视频由所选服务生成；取回保存到运行程序的设备，下载保存到当前设备。": "The selected service generates the video. Retrieve saves it on the server device; Download saves it on this device.",
-  "点击上方“视频端点设置”，配置云端或本机 / 内网服务后保存和启用。": "Open Video endpoint settings above, configure a cloud or local / LAN service, then save and enable it."
+  "点击上方“视频端点设置”，配置云端或本机 / 内网服务后保存和启用。": "Open Video endpoint settings above, configure a cloud or local / LAN service, then save and enable it.",
+  "当前端点不支持 {0}，已自动回退到支持的最大分辨率 {1}": "This endpoint does not support {0}; automatically falling back to the maximum supported resolution {1}"
 }

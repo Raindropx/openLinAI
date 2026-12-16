@@ -1,6 +1,7 @@
 import { ClockCircleOutlined } from '@ant-design/icons'
 import { Tag, Tooltip } from 'antd'
 import type { Task } from '../../../../../server/common/task-manager'
+import { formatResolutionLabel } from '../../../../../shared/image-resolutions'
 import { studioSourceLabel } from '../../../../../shared/studio'
 import { t, useAppLanguage } from '../../../../i18n'
 import {
@@ -287,14 +288,21 @@ export function TaskItemTags({
             : task.rawTemplate.aspectRatio}
         </Tag>
       )}
-      {task.size && (
+      {(task.providerSize || task.size) && (
         <Tooltip
-          title={t(
-            '该尺寸仅为输入时设置的尺寸，实际会受到模型最大像素限制、比例调整和分组分辨率可用性，以实际图片比例为准',
-          )}
+          title={
+            task.providerSize && task.size && task.providerSize !== task.size
+              ? t('当前端点不支持 {0}，已自动回退到支持的最大分辨率 {1}', [
+                  formatResolutionLabel(task.size),
+                  formatResolutionLabel(task.providerSize),
+                ])
+              : t(
+                  '该尺寸仅为输入时设置的尺寸，实际会受到模型最大像素限制、比例调整和分组分辨率可用性，以实际图片比例为准',
+                )
+          }
           className="cursor-pointer"
         >
-          <Tag color="magenta">{task.size}</Tag>
+          <Tag color="magenta">{task.providerSize || task.size}</Tag>
         </Tooltip>
       )}
       {(task.providerQuality || task.quality) && (

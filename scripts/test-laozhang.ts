@@ -360,8 +360,13 @@ async function main() {
       imagePaths: [reference, reference, reference],
     })
     assert.equal((grokMulti.init.body as FormData).getAll('image[]').length, 3)
+    const grokFallback = await buildLaoZhangImageRequest({
+      ...options,
+      model: 'grok-imagine-image-2.0',
+      size: '4k',
+    })
+    assert.equal(JSON.parse(grokFallback.init.body as string).resolution, '2k')
     for (const invalid of [
-      { size: '4k' as const },
       { laozhangQuality: 'high' as const },
       { imagePaths: Array(4).fill(reference) },
       { aspectRatio: '9:21' },
@@ -605,7 +610,7 @@ async function main() {
     }
     const before = submissions.length
     const rejected = await trial(
-      { size: '4k', n: 3 },
+      { size: '2k', n: 3 },
       { ...endpoint, model: 'gemini-3.1-flash-lite-image' },
     )
     assert.equal(rejected.success, false)
@@ -614,6 +619,17 @@ async function main() {
       before,
       'Unsupported batch must fail before submission',
     )
+    const liteFallback = await trial(
+      { size: '4k', n: 1 },
+      { ...endpoint, model: 'gemini-3.1-flash-lite-image' },
+    )
+    assert.equal(liteFallback.success, true)
+    assert.deepEqual(liteFallback.resolutionFallback, {
+      requested: '4K',
+      resolved: '1K',
+    })
+    assert.equal(submissions.at(-1)!.body.generationConfig.imageConfig.imageSize, '1K')
+    assert.equal((await getTask(liteFallback.taskId)).providerSize, '1k')
     await assert.rejects(
       buildLaoZhangImageRequest({ ...options, model: 'flux-2-pro' }),
     )
@@ -627,8 +643,12 @@ async function main() {
     await assert.rejects(
       buildLaoZhangImageRequest({ ...options, laozhangQuality: 'max' }),
     )
-    assert.throws(() =>
+    assert.equal(
       laoZhangSeedreamSize('seedream-5-0-pro-260628', '1:1', '4k'),
+      '2048x2048',
+    )
+    assert.throws(() =>
+      laoZhangSeedreamSize('seedream-4-5-251128', '1:1', '1k'),
     )
     assert.equal(laoZhangImageSize('16:9', '4k'), '3840x2160')
     const seedDimensions = laoZhangSeedreamSize(

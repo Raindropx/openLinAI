@@ -68,7 +68,7 @@ const endpointSchema = z
       .array(z.object({ path: z.string(), scale: z.number().finite() }))
       .optional(),
     spicySeed: z.number().finite().optional(),
-    spicyResolution: z.enum(['1k', '1.5k', '2k']).optional(),
+    spicyResolution: z.enum(['1k', '1.5k', '2k', '3k']).optional(),
   })
   .passthrough()
 

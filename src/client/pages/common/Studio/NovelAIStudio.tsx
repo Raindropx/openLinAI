@@ -47,6 +47,7 @@ import {
 import { t, useAppLanguage } from '../../../i18n'
 import { localizeLlmPrompt } from '../../../prompts/localize'
 import { useGlobalStore } from '../../../store/global'
+import { handleImagePasteEvent } from '../../../utils/clipboardImage'
 import { imageBlobToUploadDataUrl } from '../../../utils/image'
 import {
   uploadInputImageFile,
@@ -610,7 +611,7 @@ export function NovelAIStudio({
       return false
     }
     await stageReferenceImage(
-      { name: file.name, source: '上传文件' },
+      { name: file.name || t('粘贴图片'), source: '上传文件' },
       () => uploadInputImageFile(file, {
         maxDimension: NOVELAI_REFERENCE_MAX_DIMENSION,
       }),
@@ -1003,7 +1004,20 @@ export function NovelAIStudio({
                 name="prompt"
                 rules={[{ required: true, message: t('请输入提示词') }]}
               >
-                <Input.TextArea autoSize={{ minRows: 4, maxRows: 12 }} />
+                <Input.TextArea
+                  autoSize={{ minRows: 4, maxRows: 12 }}
+                  onPaste={
+                    action !== 'generate'
+                      ? (event) => {
+                          handleImagePasteEvent(event, (files) => {
+                            if (files[0] && !referenceLoading && !generating) {
+                              void uploadReferenceFile(files[0])
+                            }
+                          })
+                        }
+                      : undefined
+                  }
+                />
               </Form.Item>
               <Form.Item label="UC（Undesired Content）" name="negativePrompt">
                 <Input.TextArea

@@ -1,10 +1,20 @@
 import { PictureOutlined, UploadOutlined } from '@ant-design/icons'
 import { Button, message, Modal, Upload } from 'antd'
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import {
+  forwardRef,
+  lazy,
+  Suspense,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type ForwardedRef,
+} from 'react'
 import { createPortal } from 'react-dom'
 import { changePendingImages } from '../../../../hooks/usePendingImages'
 import { useRecentImages } from '../../../../hooks/useRecentImages'
 import { t, useAppLanguage } from '../../../../i18n'
+import { isImageFile } from '../../../../utils/clipboardImage'
 import { fetchLocalImageMetadata, localImageVariant } from '../../../../utils/imageUrls'
 import {
   uploadInputImageBase64,
@@ -28,6 +38,10 @@ const ImageEditorModal = lazy(() =>
   })),
 )
 
+export interface ImageUploadRef {
+  uploadFiles: (files: File[]) => void
+}
+
 interface ImageUploadProps {
   value?: string[]
   onChange?: (urls: string[]) => void
@@ -35,12 +49,19 @@ interface ImageUploadProps {
   onFirstImageSize?: (width: number, height: number) => void
 }
 
-export function ImageUpload({
-  value = [],
-  onChange,
-  onUploadingChange,
-  onFirstImageSize,
-}: ImageUploadProps) {
+export const ImageUpload = forwardRef<ImageUploadRef, ImageUploadProps>(
+  ImageUploadComponent,
+)
+
+function ImageUploadComponent(
+  {
+    value = [],
+    onChange,
+    onUploadingChange,
+    onFirstImageSize,
+  }: ImageUploadProps,
+  ref: ForwardedRef<ImageUploadRef>,
+) {
   useAppLanguage()
 
   const uploadingCountRef = useRef(0)
@@ -158,6 +179,20 @@ export function ImageUpload({
   const handleUploadRef = useRef(handleUpload)
   handleUploadRef.current = handleUpload
 
+  useImperativeHandle(
+    ref,
+    () => ({
+      uploadFiles(files: File[]) {
+        files.forEach((file) => {
+          if (isImageFile(file)) {
+            void handleUploadRef.current(file)
+          }
+        })
+      },
+    }),
+    [],
+  )
+
   useEffect(() => {
     const handleDragOver = (e: DragEvent) => {
       if (
@@ -191,7 +226,7 @@ export function ImageUpload({
         const files = e.dataTransfer?.files
         if (files && files.length > 0) {
           Array.from(files).forEach((file) => {
-            if (file.type.startsWith('image/')) {
+            if (isImageFile(file)) {
               handleUploadRef.current(file)
             }
           })

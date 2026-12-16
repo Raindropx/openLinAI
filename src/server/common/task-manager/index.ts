@@ -35,6 +35,8 @@ export interface Task {
   outputUrls?: string[]
   createdAt: number
   size?: GptImageSize
+  /** Provider-specific effective size, when 4K falls back to a lower supported tier (e.g. '3k'). */
+  providerSize?: string
   quality?: GptImageQuality
   /** Provider-specific effective quality, when it differs from the task setting. */
   providerQuality?: string
@@ -437,6 +439,7 @@ export class TaskManager extends EventEmitter {
           status: 'running' as const,
           error: undefined,
           duration: undefined,
+          providerSize: undefined,
           providerQuality: undefined,
           imageBilling: undefined,
           gptTokenUsage: undefined,

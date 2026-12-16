@@ -2,6 +2,7 @@ import { checkGenerationCancelled } from '../../common/image-lifecycle'
 import crypto from 'crypto'
 import type { SpicyLora } from '../../../shared/spicyapi'
 import { isSpicyNanoBanana3, SPICY_NANO_BANANA_3_SVG, spicyBaseURL } from '../../../shared/spicyapi'
+import { resolveImageResolution, type ResolvedImageResolution } from '../../../shared/image-resolutions'
 import { fetchWithTimeout } from '../utils/fetch'
 
 type JsonObject = Record<string, any>
@@ -87,6 +88,20 @@ export async function getSpicyModel(
   return record
 }
 
+export function resolveSpicyImageResolution(
+  record: JsonObject,
+  resolution: string,
+  svg = false,
+): ResolvedImageResolution | undefined {
+  if (svg) return undefined
+  const values = record?.inputSchema?.properties?.resolution?.enum
+  if (!Array.isArray(values)) return undefined
+  return resolveImageResolution(
+    resolution,
+    values.filter((value: unknown): value is string => typeof value === 'string'),
+  )
+}
+
 /** Validate before uploading files or submitting a billable task. */
 export function buildSpicyImageBody(options: {
   model: string
@@ -116,7 +131,8 @@ export function buildSpicyImageBody(options: {
   }
   else if (options.aspectRatio !== '1:1')
     throw new Error(`SpicyAPI 模型 ${model} 不支持比例设置`)
-  if (properties.resolution) input.resolution = options.resolution
+  const resolvedResolution = resolveSpicyImageResolution(record, options.resolution, svg)
+  if (properties.resolution) input.resolution = resolvedResolution?.value ?? options.resolution
   else if (!svg && options.resolution !== '1k')
     throw new Error(`SpicyAPI 模型 ${model} 不支持分辨率设置`)
   const format = svg ? 'svg' : 'png'

@@ -13,6 +13,10 @@ import {
   validateGptImageOptions,
 } from '../../../../../shared/gpt-image-options'
 import { imageRatioError } from '../../../../../shared/image-ratios'
+import {
+  extractResolutionFallback,
+  type ResolutionFallback,
+} from '../../../../../shared/image-resolutions'
 import type { AppType } from '../../../../../server'
 import type { TaskTemplate } from '../../../../../server/common/template-manager'
 import type {
@@ -265,7 +269,37 @@ export function TemplateForm({
     const originalPrompt = pendingOriginalPromptRef.current
     pendingOriginalPromptRef.current = undefined
 
-    message.success(t('任务提交成功'))
+    let resolutionFallback: ResolutionFallback | undefined
+    if (size === '4k') {
+      try {
+        const checkRes = await client.api.gptImage['resolve-size'].$post({
+          json: {
+            endpointId,
+            size,
+            hasImages: imageUrls.length > 0,
+            outputFormat: gptImageOptions?.outputFormat,
+          },
+        })
+        const checkData = await checkRes.json()
+        if (checkData.success) {
+          resolutionFallback = extractResolutionFallback(checkData)
+        }
+      } catch {
+        // Fallback will still be applied server-side during generation.
+      }
+    }
+
+    if (resolutionFallback) {
+      message.warning(
+        t('当前端点不支持 {0}，已自动回退到支持的最大分辨率 {1}', [
+          resolutionFallback.requested,
+          resolutionFallback.resolved,
+        ]),
+        5,
+      )
+    } else {
+      message.success(t('任务提交成功'))
+    }
     // 提交即让任务列表与画布自动聚焦到最新任务，无需等待生成成功
     setFocusNewestTask()
     try {
@@ -294,6 +328,16 @@ export function TemplateForm({
       if (!data.success) {
         message.error(t(data.error || '') || t('生成失败'))
       } else {
+        const responseFallback = extractResolutionFallback(data)
+        if (!resolutionFallback && responseFallback) {
+          message.warning(
+            t('当前端点不支持 {0}，已自动回退到支持的最大分辨率 {1}', [
+              responseFallback.requested,
+              responseFallback.resolved,
+            ]),
+            5,
+          )
+        }
         // 提交成功后让任务列表与画布自动聚焦到最新任务
         setFocusNewestTask()
       }

@@ -80,7 +80,7 @@ export interface GptImageEndpoint {
   geminiSafetySettings?: GeminiSafetySettings
   spicyLoras?: import('../../../shared/spicyapi').SpicyLora[]
   spicySeed?: number
-  spicyResolution?: '1k' | '1.5k' | '2k'
+  spicyResolution?: '1k' | '1.5k' | '2k' | '3k'
   /** New API 实际消费日志不可用时，用于费用估算的分组倍率快照。 */
   groupRatio?: number
   /**

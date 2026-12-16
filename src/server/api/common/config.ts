@@ -78,7 +78,7 @@ const configApi = new Hono()
                 )
                 .optional(),
               spicySeed: z.number().int().min(0).max(2147483647).optional(),
-              spicyResolution: z.enum(['1k', '1.5k', '2k']).optional(),
+              spicyResolution: z.enum(['1k', '1.5k', '2k', '3k']).optional(),
               groupRatio: z.number().finite().nonnegative().optional(),
               engine: z
                 .enum([

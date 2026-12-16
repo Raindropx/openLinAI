@@ -2,6 +2,7 @@ import { withImageGeneration } from '../../common/image-lifecycle'
 import fs from 'fs-extra'
 import path from 'path'
 import { isFourFiveRatio } from '../../../shared/image-ratios'
+import { resolveImageResolution, type ResolvedImageResolution } from '../../../shared/image-resolutions'
 import { INPUT_IMAGES_DIR } from '../../common/static'
 import { GENERATED_IMAGES_API_PATH } from '../../common/static/enum'
 import { taskManager, type Task } from '../../common/task-manager'
@@ -62,7 +63,7 @@ function getErrorMessage(
     : data.error?.message || fallback
 }
 
-async function getImageModel(options: {
+export async function getOpenRouterImageModel(options: {
   apiKey: string
   baseURL: string
   model: string
@@ -123,6 +124,15 @@ function pickEnumValue(
   )
 }
 
+export function resolveOpenRouterResolution(
+  model: OpenRouterImageModel,
+  size: GptImageSize,
+): ResolvedImageResolution | undefined {
+  const descriptor = model.supported_parameters?.resolution
+  if (descriptor?.type !== 'enum' || !descriptor.values?.length) return undefined
+  return resolveImageResolution(size, descriptor.values)
+}
+
 function buildSupportedParameters(options: {
   model: OpenRouterImageModel
   size: GptImageSize
@@ -131,11 +141,16 @@ function buildSupportedParameters(options: {
 }) {
   const { model, size, quality, aspectRatio } = options
   const supported = model.supported_parameters || {}
-  const resolution = pickEnumValue(supported.resolution, size.toUpperCase())
+  const resolvedResolution = resolveOpenRouterResolution(model, size)
+  const resolution = resolvedResolution?.value
   const ratio = pickEnumValue(supported.aspect_ratio, aspectRatio)
   const supportedQuality = pickEnumValue(supported.quality, quality)
 
-  if (supported.resolution && !resolution) {
+  if (resolvedResolution?.fallback) {
+    logger.info(
+      `Model ${model.id} does not support resolution ${size.toUpperCase()}; using ${resolvedResolution.label}`,
+    )
+  } else if (supported.resolution && !resolution) {
     logger.info(
       `Model ${model.id} does not support resolution ${size.toUpperCase()}`,
     )
@@ -152,9 +167,12 @@ function buildSupportedParameters(options: {
   }
 
   return {
-    ...(resolution ? { resolution } : {}),
-    ...(ratio ? { aspect_ratio: ratio } : {}),
-    ...(supportedQuality ? { quality: supportedQuality } : {}),
+    parameters: {
+      ...(resolution ? { resolution } : {}),
+      ...(ratio ? { aspect_ratio: ratio } : {}),
+      ...(supportedQuality ? { quality: supportedQuality } : {}),
+    },
+    resolvedResolution,
   }
 }
 
@@ -218,7 +236,7 @@ async function runHandleOpenRouterImageGeneration(options: {
   const startTime = Date.now()
 
   try {
-    const capability = await getImageModel({ apiKey, baseURL, model })
+    const capability = await getOpenRouterImageModel({ apiKey, baseURL, model })
     validateReferenceCount(capability, template.images.length)
 
     const inputReferences: Array<{
@@ -238,12 +256,20 @@ async function runHandleOpenRouterImageGeneration(options: {
       })
     }
 
-    const sharedParameters = buildSupportedParameters({
-      model: capability,
-      size,
-      quality,
-      aspectRatio: template.aspectRatio || '1:1',
-    })
+    const { parameters: sharedParameters, resolvedResolution } =
+      buildSupportedParameters({
+        model: capability,
+        size,
+        quality,
+        aspectRatio: template.aspectRatio || '1:1',
+      })
+    const resolutionFallback = resolvedResolution?.fallbackInfo
+    const effectiveSize = resolvedResolution?.fallback
+      ? resolvedResolution.normalized
+      : size
+    if (resolvedResolution?.fallback) {
+      await taskManager.updateTask(task.id, { providerSize: effectiveSize })
+    }
     const requestedCount = Math.max(1, template.n || 1)
     const maxPerRequest = getMaxImagesPerRequest(capability)
     const batchSizes: number[] = []
@@ -325,7 +351,7 @@ async function runHandleOpenRouterImageGeneration(options: {
           engine: 'openrouter-images',
           title: template.title,
           endpointName,
-          requestedSize: size,
+          requestedSize: effectiveSize,
           aspectRatio: template.aspectRatio || '1:1',
           quality,
           referenceImageCount: template.images.length,
@@ -379,7 +405,12 @@ async function runHandleOpenRouterImageGeneration(options: {
     logger.info(`OpenRouter image task finished: ${model}`)
     return {
       status: 200,
-      data: { success: true as const, outputUrls, taskId: task.id },
+      data: {
+        success: true as const,
+        outputUrls,
+        taskId: task.id,
+        ...(resolutionFallback ? { resolutionFallback } : {}),
+      },
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)

@@ -18,6 +18,7 @@ import { buildPromptWithAspectRatio } from './index'
 import {
   buildLaoZhangImageRequest,
   generateLaoZhangImage,
+  resolveLaoZhangImageSize,
 } from './laozhang-api'
 
 async function runHandleLaoZhangImageGeneration(
@@ -85,6 +86,18 @@ async function runHandleLaoZhangImageGeneration(
     }
     // Validate the whole batch before the first paid submission.
     const builtRequest = await buildLaoZhangImageRequest(request)
+    const resolvedSize = resolveLaoZhangImageSize(
+      model,
+      size,
+      gptImageOptions?.outputFormat,
+    )
+    const resolutionFallback = resolvedSize?.fallbackInfo
+    const effectiveSize = resolvedSize?.fallback ? resolvedSize.normalized : size
+    if (resolvedSize?.fallback) {
+      logger.info(
+        `LaoZhang model ${model} does not support resolution ${size.toUpperCase()}; using ${resolvedSize.label}`,
+      )
+    }
     const providerQuality =
       getLaoZhangImageFamily(model) === 'grok' && !imagePaths.length
         ? options.laozhangQuality || 'medium'
@@ -94,7 +107,10 @@ async function runHandleLaoZhangImageGeneration(
               options.laozhangGptImage2Mode !== 'official')
           ? 'auto'
           : options.laozhangQuality || quality
-    await taskManager.updateTask(task.id, { providerQuality })
+    await taskManager.updateTask(task.id, {
+      providerQuality,
+      ...(resolvedSize?.fallback ? { providerSize: effectiveSize } : {}),
+    })
     const metadata = writeMetadata
       ? {
           title: template.title,
@@ -107,7 +123,7 @@ async function runHandleLaoZhangImageGeneration(
             gptImageOptions?.outputFormat === 'gif' &&
             model !== LAOZHANG_NANO_BANANA_3
               ? 'auto'
-              : size,
+              : effectiveSize,
           aspectRatio: template.aspectRatio || '1:1',
           quality: providerQuality,
           referenceImageCount: imagePaths.length,
@@ -167,7 +183,12 @@ async function runHandleLaoZhangImageGeneration(
     })
     return {
       status: 200,
-      data: { success: true as const, outputUrls, taskId: task.id },
+      data: {
+        success: true as const,
+        outputUrls,
+        taskId: task.id,
+        ...(resolutionFallback ? { resolutionFallback } : {}),
+      },
     }
   } catch (error) {
     const message = `[老张 API] ${error instanceof Error ? error.message : String(error)}`

@@ -26,6 +26,7 @@ import {
 } from '../../../../shared/video'
 import { useTasks } from '../../../hooks/useTasks'
 import { t, useAppLanguage } from '../../../i18n'
+import { handleImagePasteEvent } from '../../../utils/clipboardImage'
 import {
   uploadInputImageFile,
   uploadInputImageFromUrl,
@@ -281,6 +282,81 @@ export function VideoStudio({
     }
   }
 
+  async function handlePromptPasteImages(files: File[]) {
+    if (!provider || uploadPending.current) return
+    const currentMode = form.getFieldValue(
+      'generationType',
+    ) as VideoRequest['generationType']
+    const mode =
+      currentMode === 'text_to_video'
+        ? provider.generationTypes.includes('reference_to_video')
+          ? 'reference_to_video'
+          : 'image_to_video'
+        : currentMode
+    if (!provider.generationTypes.includes(mode)) {
+      message.warning(t('当前服务商不支持图片输入'))
+      return
+    }
+    const limits = provider.references
+    let remainingSlots =
+      mode === 'reference_to_video'
+        ? limits
+          ? Math.max(
+              0,
+              Math.min(
+                limits.maxTotalFiles - references.length,
+                limits.maxImages -
+                  references.filter((ref) => ref.type === 'image').length,
+              ),
+            )
+          : 0
+        : 1
+    if (mode === 'reference_to_video' && remainingSlots <= 0) {
+      message.warning(t('参考素材数量已达上限，请先移除素材'))
+      return
+    }
+
+    const candidates = mode === 'reference_to_video' ? files : files.slice(0, 1)
+    uploadPending.current = true
+    setUploading(true)
+    let switchedMode = currentMode === mode
+    try {
+      for (const file of candidates) {
+        if (mode === 'reference_to_video' && remainingSlots <= 0) {
+          message.warning(t('参考素材数量已达上限，请先移除素材'))
+          break
+        }
+        if (file.size > 16 * 1024 * 1024) {
+          message.error(t('参考图不能超过 16 MiB'))
+          continue
+        }
+        if (!switchedMode) {
+          form.setFieldValue('generationType', mode)
+          switchedMode = true
+        }
+        try {
+          const url = await uploadInputImageFile(file)
+          if (mode === 'reference_to_video') {
+            remainingSlots -= 1
+            setReferences((current) => [
+              ...current,
+              { type: 'image', imageUrl: url },
+            ])
+          } else if (frameSlot === 'last' && frameMode === 'first_last_frame') {
+            setLastReference(url)
+          } else {
+            setReference(url)
+          }
+        } catch (cause) {
+          message.error((cause as Error).message)
+        }
+      }
+    } finally {
+      uploadPending.current = false
+      setUploading(false)
+    }
+  }
+
   return (
     <div className="studio-video-content" data-mobile-panel={mobilePanel}>
       <div className="studio-video-mobile-switch">
@@ -521,6 +597,11 @@ export function VideoStudio({
                     rows={3}
                     maxLength={provider?.maxPromptLength || 20000}
                     showCount
+                    onPaste={(event) => {
+                      handleImagePasteEvent(event, (files) => {
+                        void handlePromptPasteImages(files)
+                      })
+                    }}
                   />
                 </Form.Item>
                 {(generationType === 'image_to_video' ||

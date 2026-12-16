@@ -24,6 +24,7 @@ import { handleLaoZhangImageGeneration } from '../module/gpt-image/laozhang-imag
 import { handleNovelAIImageGeneration } from '../module/gpt-image/novelai-image'
 import { fetchNovelAIAnlas } from '../module/gpt-image/novelai-balance'
 import { handleOpenRouterImageGeneration } from '../module/gpt-image/openrouter-image'
+import { resolveEndpointImageSize } from '../module/gpt-image/resolve-size'
 import { handleSpicyImageGeneration } from '../module/gpt-image/spicyapi-image'
 import { handleVeniceImageGeneration } from '../module/gpt-image/venice-image'
 import { fetchWithTimeout } from '../module/utils/fetch'
@@ -473,6 +474,43 @@ const gptImageApi = new Hono()
       )
     }
   })
+  .post(
+    '/resolve-size',
+    zValidator(
+      'json',
+      z.object({
+        endpointId: z.string().min(1, 'Endpoint ID is required'),
+        size: z.enum(['1k', '2k', '4k']),
+        hasImages: z.boolean().optional().default(false),
+        outputFormat: z.string().optional(),
+      }),
+    ),
+    async (c) => {
+      const { endpointId, size, hasImages, outputFormat } = c.req.valid('json')
+      const endpoint = getEndpointById(endpointId)
+      if (!endpoint || endpoint.disabled) {
+        return c.json({
+          success: true as const,
+          requestedSize: size,
+          resolvedSize: size,
+          fallback: false as const,
+          resolutionFallback: undefined,
+        })
+      }
+      const resolved = await resolveEndpointImageSize(endpoint, {
+        size,
+        hasImages,
+        outputFormat,
+      })
+      return c.json({
+        success: true as const,
+        requestedSize: size,
+        resolvedSize: resolved?.fallback ? resolved.normalized : size,
+        fallback: Boolean(resolved?.fallback),
+        resolutionFallback: resolved?.fallbackInfo,
+      })
+    },
+  )
   .post(
     '/generate',
     zValidator(

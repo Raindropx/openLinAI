@@ -16,6 +16,7 @@ import {
   buildSpicyImageBody,
   generateSpicyImage,
   getSpicyModel,
+  resolveSpicyImageResolution,
   uploadSpicyImage,
 } from './spicyapi-api'
 
@@ -34,7 +35,7 @@ async function runHandleSpicyImageGeneration(options: {
   existingTask?: Task
   spicyLoras?: SpicyLora[]
   spicySeed?: number
-  spicyResolution?: '1k' | '1.5k' | '2k'
+  spicyResolution?: '1k' | '1.5k' | '2k' | '3k'
 }) {
   const {
     template,
@@ -82,17 +83,27 @@ async function runHandleSpicyImageGeneration(options: {
   try {
     const record = await getSpicyModel(options.baseURL, options.apiKey, model)
     const prompt = buildPromptWithAspectRatio(template)
+    const requestedResolution = options.spicyResolution || size
+    const resolvedResolution = resolveSpicyImageResolution(record, requestedResolution, svg)
+    const resolutionFallback = resolvedResolution?.fallbackInfo
+    const effectiveSize = resolvedResolution?.normalized ?? requestedResolution
     const body = buildSpicyImageBody({
       model,
       record,
       prompt: nanoBananaPrompt(prompt, output),
       aspectRatio: template.aspectRatio || '1:1',
-      resolution: options.spicyResolution || size,
+      resolution: requestedResolution,
       images: template.images,
       loras: options.spicyLoras,
       seed: options.spicySeed,
       transparentBackground: output?.transparentBackground,
     })
+    if (resolvedResolution?.fallback) {
+      logger.info(
+        `SpicyAPI model ${model} does not support resolution ${requestedResolution.toUpperCase()}; using ${resolvedResolution.label}`,
+      )
+      await taskManager.updateTask(task.id, { providerSize: effectiveSize })
+    }
     const images = await Promise.all(
       template.images.map(async (url) => {
         const imagePath = path.join(INPUT_IMAGES_DIR, path.basename(url))
@@ -131,7 +142,7 @@ async function runHandleSpicyImageGeneration(options: {
           engine: 'spicyapi-images',
           title: template.title,
           endpointName,
-          requestedSize: svg ? 'auto' : options.spicyResolution || size,
+          requestedSize: svg ? 'auto' : effectiveSize,
           aspectRatio: template.aspectRatio || '1:1',
           quality: 'auto',
           referenceImageCount: images.length,
@@ -231,7 +242,12 @@ async function runHandleSpicyImageGeneration(options: {
       logger.warn(`SpicyAPI 部分生成失败：${failures.join('; ')}`)
     return {
       status: 200,
-      data: { success: true as const, outputUrls, taskId: task.id },
+      data: {
+        success: true as const,
+        outputUrls,
+        taskId: task.id,
+        ...(resolutionFallback ? { resolutionFallback } : {}),
+      },
     }
   } catch (error) {
     const message = `[SpicyAPI] ${error instanceof Error ? error.message : String(error)}`

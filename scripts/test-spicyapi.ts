@@ -254,7 +254,8 @@ async function main() {
     const loras = [{ path: 'https://weights.test/model.safetensors', scale: 1 }]
     assert.deepEqual(build(otherLora, { loras, seed: 7 }).input.loras, loras)
     assert.throws(() => build(seedream, { loras }), /不支持参数 loras/)
-    assert.throws(() => build(qwen, { resolution: '4k' }), /不支持 resolution/)
+    assert.equal(build(qwen, { resolution: '4k' }).input.resolution, '2k')
+    assert.throws(() => build(qwen, { resolution: '8k' }), /不支持 resolution/)
     assert.throws(
       () => build(qwen, { aspectRatio: 'auto' }),
       /不支持 aspect_ratio/,
